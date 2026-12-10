@@ -10,10 +10,11 @@ from app.retrieval.reranker import extract_focus_terms, rerank_candidates
 
 
 _CLAUSE_SPLIT_RE = re.compile(r"\s+(?:and also|and|or|while)\s+|;\s+", re.IGNORECASE)
-_CONDITION_MARKERS = (
+_QUALIFIER_MARKERS = (
     "exception", "exceptions", "unless", "except", "subject to",
     "approval", "approved", "eligible", "eligibility", "must", "only if",
-    "provided that", "conflict", "however",
+    "provided that", "conflict", "however", "cannot", "not permitted",
+    "prohibited", "not eligible", "restriction", "restrictions",
 )
 
 
@@ -49,16 +50,13 @@ def _merge_candidate(
     )
 
 
-def _needs_exception_followup(top_candidates: list[RetrievedCandidate]) -> bool:
-    for cand in top_candidates[:3]:
-        low = cand.chunk.parent_section_text.lower()
-        if any(marker in low for marker in _CONDITION_MARKERS):
-            return True
-    return False
+def _has_qualifying_language(candidate: RetrievedCandidate) -> bool:
+    low = candidate.chunk.raw_text.lower()
+    return any(marker in low for marker in _QUALIFIER_MARKERS)
 
 
 class EvidenceInvestigator:
-    """Runs multi-stage retrieval, exception follow-ups, and sufficiency checks."""
+    """Runs bounded multi-stage retrieval, cross-document exception lookup, and sufficiency checks."""
 
     def __init__(
         self,
@@ -72,38 +70,87 @@ class EvidenceInvestigator:
         self.final_evidence_k = final_evidence_k
         self.min_rerank_score = min_rerank_score
 
+    def _select_diverse_evidence(
+        self,
+        reranked: list[RetrievedCandidate],
+        focus_terms: list[str],
+    ) -> list[RetrievedCandidate]:
+        """Select top evidence while reserving bounded room for cross-doc qualifiers/exceptions."""
+        primary = [c for c in reranked if c.rerank_score >= self.min_rerank_score]
+        if not primary:
+            return []
+
+        selected = list(primary[: self.final_evidence_k])
+        selected_ids = {c.chunk.chunk_id for c in selected}
+        primary_doc = selected[0].chunk.doc_id
+
+        # Look for qualifying/restrictive/contradictory passages in other documents or sections
+        # that share topic focus terms even if they ranked slightly below redundant primary chunks.
+        qualifier_floor = self.min_rerank_score * 0.70
+        secondary_qualifiers: list[RetrievedCandidate] = []
+        for cand in reranked:
+            if cand.chunk.chunk_id in selected_ids:
+                continue
+            if cand.rerank_score < qualifier_floor:
+                continue
+            if cand.chunk.doc_id == primary_doc and cand.chunk.section == selected[0].chunk.section:
+                continue
+            cand_low = cand.chunk.text.lower()
+            shares_focus = any(term in cand_low for term in focus_terms) if focus_terms else True
+            if shares_focus and _has_qualifying_language(cand):
+                secondary_qualifiers.append(cand)
+
+        if secondary_qualifiers and self.final_evidence_k >= 2:
+            # Prefer a different document first, then different sections.
+            secondary_qualifiers.sort(
+                key=lambda c: (c.chunk.doc_id != primary_doc, c.rerank_score),
+                reverse=True,
+            )
+            max_reserved = min(2, max(1, self.final_evidence_k // 3))
+            for qualifier in secondary_qualifiers[:max_reserved]:
+                if len(selected) < self.final_evidence_k:
+                    selected.append(qualifier)
+                    selected_ids.add(qualifier.chunk.chunk_id)
+                else:
+                    # Replace the lowest-scoring redundant primary-doc chunk (keep rank 0 intact).
+                    for replace_idx in range(len(selected) - 1, 0, -1):
+                        if selected[replace_idx].chunk.doc_id == primary_doc:
+                            selected[replace_idx] = qualifier
+                            selected_ids.add(qualifier.chunk.chunk_id)
+                            break
+
+        return selected
+
     def _expand_sibling_context(
         self,
         selected: list[RetrievedCandidate],
         all_chunks: list[TextChunk],
     ) -> list[RetrievedCandidate]:
-        """Include closely related sibling chunks from the same section if space permits."""
+        """Include closely related sibling chunks from the top sections within budget."""
         selected_ids = {c.chunk.chunk_id for c in selected}
         expanded = list(selected)
-
-        # Look for adjacent chunks inside the top-ranked candidate's section.
         if not selected:
             return expanded
-        top = selected[0]
-        for chunk in all_chunks:
-            if len(expanded) >= self.final_evidence_k + 2:
-                break
-            if (
-                chunk.doc_id == top.chunk.doc_id
-                and chunk.section == top.chunk.section
-                and chunk.chunk_id not in selected_ids
-            ):
-                selected_ids.add(chunk.chunk_id)
-                expanded.append(
-                    RetrievedCandidate(
-                        chunk=chunk,
-                        bm25_score=top.bm25_score * 0.5,
-                        semantic_score=top.semantic_score * 0.5,
-                        hybrid_score=top.hybrid_score * 0.5,
-                        rerank_score=round(top.rerank_score * 0.65, 6),
-                        matched_subqueries=("section_context_expansion",),
+
+        top_sections = list(dict.fromkeys((c.chunk.doc_id, c.chunk.section) for c in selected[:2]))
+        budget = self.final_evidence_k + 2
+        for doc_id, section in top_sections:
+            for chunk in all_chunks:
+                if len(expanded) >= budget:
+                    return expanded
+                if chunk.doc_id == doc_id and chunk.section == section and chunk.chunk_id not in selected_ids:
+                    selected_ids.add(chunk.chunk_id)
+                    base = next(c for c in selected if c.chunk.doc_id == doc_id and c.chunk.section == section)
+                    expanded.append(
+                        RetrievedCandidate(
+                            chunk=chunk,
+                            bm25_score=base.bm25_score * 0.5,
+                            semantic_score=base.semantic_score * 0.5,
+                            hybrid_score=base.hybrid_score * 0.5,
+                            rerank_score=round(base.rerank_score * 0.65, 6),
+                            matched_subqueries=("section_context_expansion",),
+                        )
                     )
-                )
         return expanded
 
     def investigate(self, question: str) -> EvidencePackage:
@@ -119,17 +166,20 @@ class EvidenceInvestigator:
 
         initial_reranked = rerank_candidates(question, list(candidate_pool.values()))
 
-        # Stage 2: Adaptive follow-up search for exceptions, eligibility, and conditions.
+        # Stage 2: Always run a bounded qualifying/exception/contradiction follow-up across the KB
+        # whenever Stage 1 finds plausible domain candidates, even if primary passages lack trigger words.
         focus_terms = extract_focus_terms(question)
-        if initial_reranked and focus_terms and _needs_exception_followup(initial_reranked):
-            followup_query = " ".join(focus_terms[:5]) + " exception eligibility condition approval limit"
-            for hit in self.retriever.retrieve(followup_query, top_k=max(4, self.retrieval_top_k // 2)):
+        if initial_reranked and focus_terms and initial_reranked[0].rerank_score >= (self.min_rerank_score * 0.75):
+            followup_query = (
+                " ".join(focus_terms[:5])
+                + " exception condition eligibility restriction approval limit cannot unless"
+            )
+            followup_k = max(6, self.retrieval_top_k)
+            for hit in self.retriever.retrieve(followup_query, top_k=followup_k):
                 _merge_candidate(candidate_pool, hit)
 
         reranked = rerank_candidates(question, list(candidate_pool.values()))
-        top_candidates = [c for c in reranked if c.rerank_score >= self.min_rerank_score][
-            : self.final_evidence_k
-        ]
+        top_candidates = self._select_diverse_evidence(reranked, focus_terms)
 
         if not top_candidates:
             return EvidencePackage(
@@ -140,13 +190,11 @@ class EvidenceInvestigator:
                 notes="No retrieved passage met the minimum evidence threshold.",
             )
 
-        # Ensure multi-document evidence diversity when multiple docs score strongly.
         expanded = self._expand_sibling_context(
             top_candidates,
             self.retriever.vector_store.chunks,
         )
 
-        # Check focus-term coverage across all selected evidence.
         combined_text = " ".join(c.chunk.text.lower() for c in expanded)
         covered_terms = [t for t in focus_terms if t in combined_text]
         coverage_ratio = (len(covered_terms) / len(focus_terms)) if focus_terms else 1.0

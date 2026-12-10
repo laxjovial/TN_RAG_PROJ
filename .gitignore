@@ -25,6 +25,15 @@ data/index/
 *.sqlite
 *.sqlite3
 
+# Private policy documents, test questions & generated evaluation files
+# (If submitting evaluation output in a private assignment repo, use `git add -f results.csv`.)
+policies/*.md
+!policies/.gitkeep
+test_questions.csv
+judgements.csv
+evaluation_review.csv
+results.csv
+
 # IDE & OS files
 .vscode/
 .idea/

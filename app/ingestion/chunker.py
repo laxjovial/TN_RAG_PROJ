@@ -114,6 +114,29 @@ def _group_paragraphs(section: DocumentSection, chunk_size: int, overlap: int) -
     return raw_chunks
 
 
+def _locate_chunk_span(
+    raw_text: str,
+    raw_piece: str,
+    sec_start: int,
+    sec_end: int,
+) -> tuple[int, int]:
+    """Locate a chunk's character span strictly within its section boundaries."""
+    found_at = raw_text.find(raw_piece, sec_start, sec_end)
+    if found_at != -1:
+        return found_at, found_at + len(raw_piece)
+
+    # Whitespace-collapsed fallback when sentence splitting joined lines across a newline.
+    section_slice = raw_text[sec_start:sec_end]
+    words = [re.escape(w) for w in raw_piece.split()]
+    if words:
+        pattern = r"\s+".join(words)
+        match = re.search(pattern, section_slice)
+        if match:
+            return sec_start + match.start(), sec_start + match.end()
+
+    return sec_start, sec_end
+
+
 def chunk_document(
     document: DocumentRecord,
     chunk_size: int = 700,
@@ -136,9 +159,12 @@ def chunk_document(
                 f"Section {section.section_number}: {section.heading_title}\n"
                 f"{raw_piece}"
             )
-            found_at = document.raw_text.find(raw_piece, section.start_char)
-            start_char = found_at if found_at != -1 else section.start_char
-            end_char = start_char + len(raw_piece)
+            start_char, end_char = _locate_chunk_span(
+                document.raw_text,
+                raw_piece,
+                section.start_char,
+                section.end_char,
+            )
 
             chunks.append(
                 TextChunk(

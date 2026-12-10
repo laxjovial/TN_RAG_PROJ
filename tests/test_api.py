@@ -100,4 +100,6 @@ def test_ask_returns_500_on_provider_error() -> None:
         with _build_test_client(tmpdir, fail_generator=True) as client:
             resp = client.post("/ask", json={"question": "Can employees work remotely?"})
             assert resp.status_code == 500
-            assert "error" in resp.json()
+            body = resp.json()
+            assert "error" in body
+            assert "Provider unavailable" not in body["error"]

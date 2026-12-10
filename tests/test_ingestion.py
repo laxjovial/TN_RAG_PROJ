@@ -79,6 +79,27 @@ class IngestionTests(unittest.TestCase):
         b = "Domestic hotels: maximum NGN 80,000   per night."
         self.assertEqual(normalize_for_quote_check(a), normalize_for_quote_check(b))
 
+    def test_bold_numbered_heading_and_chunk_offsets_remain_inside_section(self) -> None:
+        md = (
+            "# Policy Manual\n\n"
+            "## **4. Accommodation**\n"
+            "First sentence is long enough to force splitting across chunks.\n"
+            "Second sentence continues the same paragraph across a line break. "
+            "Third sentence finishes the accommodation rule cleanly.\n\n"
+            "## 5. Meals\n"
+            "Third sentence finishes the accommodation rule cleanly.\n"
+        )
+        doc = parse_markdown_document("04_travel", md)
+        sec_nums = [s.section_number for s in doc.sections]
+        self.assertEqual(sec_nums, ["4", "5"])
+
+        chunks = chunk_documents([doc], chunk_size=110, chunk_overlap=20)
+        sec4 = next(s for s in doc.sections if s.section_number == "4")
+        for ch in [c for c in chunks if c.section == "4"]:
+            self.assertGreaterEqual(ch.start_char, sec4.start_char)
+            self.assertLessEqual(ch.end_char, sec4.end_char)
+            self.assertTrue(doc.raw_text[ch.start_char : ch.end_char].strip())
+
 
 if __name__ == "__main__":
     unittest.main()

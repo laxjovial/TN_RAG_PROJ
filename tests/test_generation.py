@@ -75,6 +75,99 @@ class GenerationTests(unittest.TestCase):
         )
         self.assertEqual(verified, [])
 
+    def test_verify_citations_rejects_mixed_valid_and_invalid_citations(self) -> None:
+        chunk = TextChunk(
+            chunk_id="c1",
+            doc_id="04_business_travel_policy",
+            section="4",
+            heading_title="Accommodation",
+            text="Domestic hotels: maximum **NGN 80,000 per night**.",
+            raw_text="Domestic hotels: maximum **NGN 80,000 per night**.",
+            start_char=0,
+            end_char=50,
+            parent_section_text="Domestic hotels: maximum **NGN 80,000 per night**.",
+        )
+        evidence_map = {"E1": RetrievedCandidate(chunk=chunk)}
+
+        # Unknown evidence_id alongside a valid one must reject all citations.
+        mixed_unknown = verify_citations(
+            [
+                {"evidence_id": "E1", "quote": "Domestic hotels: maximum NGN 80,000 per night."},
+                {"evidence_id": "E99", "quote": "Anything"},
+            ],
+            evidence_map,
+        )
+        self.assertEqual(mixed_unknown, [])
+
+        # Fabricated quote alongside a valid one must reject all citations.
+        mixed_bad_quote = verify_citations(
+            [
+                {"evidence_id": "E1", "quote": "Domestic hotels: maximum NGN 80,000 per night."},
+                {"evidence_id": "E1", "quote": "Company pays NGN 500,000 for suites."},
+            ],
+            evidence_map,
+        )
+        self.assertEqual(mixed_bad_quote, [])
+
+    def test_verify_citations_multiline_markdown_returns_exact_source_text(self) -> None:
+        source = (
+            "- Domestic hotels:\n"
+            "  maximum **NGN 80,000 per night** with receipts.\n"
+            "- Meals: NGN 15,000 per day."
+        )
+        chunk = TextChunk(
+            chunk_id="c1",
+            doc_id="04_business_travel_policy",
+            section="4",
+            heading_title="Accommodation",
+            text=source,
+            raw_text=source,
+            start_char=0,
+            end_char=len(source),
+            parent_section_text=source,
+        )
+        model_quote = "Domestic hotels: maximum NGN 80,000 per night with receipts."
+        verified = verify_citations(
+            [{"evidence_id": "E1", "quote": model_quote}],
+            {"E1": RetrievedCandidate(chunk=chunk)},
+        )
+        self.assertEqual(len(verified), 1)
+        self.assertNotEqual(verified[0].quote, model_quote)
+        self.assertIn(verified[0].quote, source)
+        self.assertIn("**NGN 80,000 per night**", verified[0].quote)
+
+    def test_answer_service_refuses_when_any_citation_is_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            docs_dir = root / "policies"
+            docs_dir.mkdir()
+            (docs_dir / "03_remote_work_policy.md").write_text(
+                "# Remote Work\n\n## 2. Limits\nEmployees may work remotely for up to three days per week.\n",
+                encoding="utf-8",
+            )
+            embedder = SemanticTestEmbedder()
+            mgr = IndexManager(docs_dir, root / "index", embedder)
+            store = mgr.ensure_ready()
+            assert mgr.bm25_index is not None
+            investigator = EvidenceInvestigator(
+                HybridRetriever(store, mgr.bm25_index, embedder),
+                min_rerank_score=0.2,
+            )
+            fake_gen = FakeGenerator(
+                output=RawGenerationOutput(
+                    status="answered",
+                    answer="Employees may work remotely up to three days per week, plus free laptops.",
+                    citations=[
+                        {"evidence_id": "E1", "quote": "Employees may work remotely for up to three days per week."},
+                        {"evidence_id": "E9", "quote": "Free laptops are provided."},
+                    ],
+                )
+            )
+            svc = AnswerService(investigator, fake_gen, kb_version=store.metadata.kb_version)
+            result = svc.answer_question("Can employees work remotely?")
+            self.assertFalse(result.answered)
+            self.assertEqual(result.citations, ())
+
     def test_answer_service_refuses_when_model_citation_cannot_be_verified(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

@@ -70,8 +70,10 @@ def parse_markdown_document(doc_id: str, raw_text: str, file_path: str = "") -> 
                 is_top_level_section = False
                 if heading_level_for_sections is not None and level == heading_level_for_sections:
                     is_top_level_section = True
-                elif sec_num is not None and "." not in raw_heading.strip().split()[0]:
-                    # Handles numbered top-level headings even when heading levels vary.
+                elif sec_num is not None and not re.match(r"^[*_\s]*\d+\.\d+", raw_heading):
+                    # Handles numbered top-level headings (e.g. "4." or "**4. Title**") across heading levels.
+                    is_top_level_section = True
+                elif level == 1 and doc_title and heading_level_for_sections is None:
                     is_top_level_section = True
 
                 if is_top_level_section:

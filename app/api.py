@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +14,9 @@ import uvicorn
 
 from app.pipeline import RAGPipeline
 from config.settings import load_settings
+
+
+logger = logging.getLogger(__name__)
 
 
 class AskRequest(BaseModel):
@@ -76,17 +80,26 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
-        first_err = exc.errors()[0] if exc.errors() else {}
-        msg = str(first_err.get("msg", "Invalid request payload."))
-        return JSONResponse(status_code=422, content={"error": msg})
+        logger.warning("Request validation failed on %s: %s", request.url.path, exc.errors())
+        return JSONResponse(
+            status_code=422,
+            content={"error": "Invalid request payload. Provide a non-empty question up to 1000 characters."},
+        )
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
-        return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+        safe_msg = str(exc.detail) if exc.status_code < 500 else "Internal server error."
+        if exc.status_code >= 500 and isinstance(exc.detail, str) and exc.detail in {
+            "Service temporarily unavailable while processing your request.",
+            "Failed to rebuild document index.",
+        }:
+            safe_msg = exc.detail
+        return JSONResponse(status_code=exc.status_code, content={"error": safe_msg})
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
-        return JSONResponse(status_code=500, content={"error": str(exc) or "Internal server error."})
+        logger.exception("Unhandled exception on %s", request.url.path)
+        return JSONResponse(status_code=500, content={"error": "Internal server error."})
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -98,9 +111,17 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
         try:
             result = rag.ask(payload.question)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            logger.warning("Invalid /ask request: %s", exc)
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid question. Provide 1 to 1000 non-whitespace characters.",
+            ) from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc) or "Internal server error.") from exc
+            logger.exception("Error processing /ask request")
+            raise HTTPException(
+                status_code=500,
+                detail="Service temporarily unavailable while processing your request.",
+            ) from exc
 
         return AskResponse(
             question=result.question,
@@ -118,7 +139,11 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
         try:
             metadata = rag.ensure_ready(force_rebuild=True)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            logger.exception("Error processing /ingest request")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to rebuild document index.",
+            ) from exc
         return {
             "status": "indexed",
             "kb_version": metadata.kb_version,

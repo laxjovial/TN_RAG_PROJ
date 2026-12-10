@@ -57,8 +57,8 @@ class AnswerService:
             )
 
         verified = verify_citations(raw_output.citations, evidence_map)
-        if not verified:
-            # Enforce citation integrity: never return answered=True without a verified quote.
+        if not raw_output.answer.strip() or not verified:
+            # Enforce citation integrity: every submitted citation must verify cleanly.
             return AnswerResult(
                 question=question,
                 answered=False,

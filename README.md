@@ -98,17 +98,22 @@ curl -X POST http://localhost:8000/ask \
 - **Generation model:** `gemini-2.5-flash` via `google-genai`, configured at `temperature=0.0` with structured JSON output (`status`, `answer`, `citations`).
 - **Local embedding model:** `sentence-transformers` (`all-MiniLM-L6-v2`) by default behind `EmbeddingBackend`. The index stores `embedding_model`, `embedding_dimension`, and `kb_version` in `data/index/metadata.json`; changing the model or any `.md` file automatically triggers re-embedding and index rebuild.
 - **Document splitting:** Markdown files are parsed into top-level numbered sections (e.g., `## 4. Accommodation` -> `"4"`, keeping `### 4.1` subsections under `"4"` and ignoring fenced code blocks). Chunks are capped at `CHUNK_SIZE_CHARS=700` with `CHUNK_OVERLAP_CHARS=120` along paragraph/sentence boundaries, keeping `raw_text` and `parent_section_text` intact for exact citations.
-- **Hybrid retrieval & reranking:** Combines full-collection `BM25Okapi` keyword search (preserving formatted numbers such as `80,000`) with exact cosine similarity search over normalized embeddings, fused via Reciprocal Rank Fusion (`RRF`). An answer-intent reranker prioritizes passages that answer the question's specific intent (quantities, deadlines, procedures, eligibility) over passages that merely share topic words, and an adaptive second-pass query searches for exceptions and qualifying conditions.
-- **Refusal & citation integrity:** If retrieved evidence fails the rerank/coverage threshold, or if the model returns `insufficient`, or if any citation quote fails exact/normalized substring verification against the source document, the endpoint refuses with `answered: false` and `citations: []`. Provider errors raise HTTP `500` (`{"error": "..."}`) rather than masking failures as refusals.
-- **Persistent SQLite cache, FAQ & feedback:** Only verified `sufficient` answers with citations are stored in `cache_entries`. Any knowledge-base or embedding-model change marks older entries `is_stale = 1`. User feedback (`/feedback`) is stored separately and never auto-promotes unverified answers into FAQ entries.
+- **Hybrid retrieval & reranking:** Combines full-collection `BM25Okapi` keyword search (preserving formatted numbers such as `80,000`) with exact cosine similarity search over normalized embeddings, fused via Reciprocal Rank Fusion (`RRF`). An answer-intent reranker prioritizes passages that answer the question's specific intent (quantities, deadlines, procedures, eligibility) over passages that merely share topic words. A bounded second-pass investigation runs across the knowledge base and reserves space for cross-document/section exceptions, restrictions, and qualifying conditions.
+- **Refusal & citation integrity:** If retrieved evidence fails the rerank/coverage threshold, or if the model returns `insufficient`, or if **any** submitted citation fails source verification (unknown `evidence_id`, empty quote, or non-matching quote), the service refuses with `answered: false` and `citations: []`. Normalized/multiline citation verification maps matches back to exact verbatim slices of the source text. Provider or internal errors log details server-side and return safe generic messages with HTTP `500` (`{"error": "..."}`) rather than exposing internal exceptions or masking failures as refusals.
+- **Persistent SQLite cache, FAQ & feedback:** Only verified `sufficient` answers with citations are stored in `cache_entries`. Updating an existing entry refreshes `created_at` for TTL accuracy. Any knowledge-base or embedding-model change marks older entries `is_stale = 1`. User feedback (`/feedback`) is stored separately and never auto-promotes unverified answers into FAQ entries.
+- **Privacy & `.gitignore`:** `policies/*.md`, `test_questions.csv`, `judgements.csv`, `evaluation_review.csv`, and `results.csv` are ignored by default so private documents and local evaluation artifacts are not committed accidentally (use `git add -f results.csv` if a private submission requires committing it).
 
 ---
 
 ## Testing & Evaluation
 
+### Test status
+- **Verified in current environment (stdlib `unittest` with deterministic stub embedder/generator):** `tests.test_settings`, `tests.test_ingestion`, `tests.test_indexing`, `tests.test_retrieval`, `tests.test_generation`, `tests.test_storage`, `tests.test_pipeline`, `tests.test_evaluation`.
+- **Requires virtual environment + `requirements.txt` (`pytest`):** `tests/test_api.py` (FastAPI `TestClient`), live `sentence-transformers` (`all-MiniLM-L6-v2`) embedding, and live Gemini generation.
+
 ### Run tests
 ```bash
-# Standard-library pipeline, ingestion, indexing, retrieval, citation, storage & CSV tests
+# Standard-library unit & pipeline tests (no external model calls)
 python3 -m unittest tests.test_settings tests.test_ingestion tests.test_indexing tests.test_retrieval tests.test_generation tests.test_storage tests.test_pipeline tests.test_evaluation -v
 
 # Full test suite including FastAPI contract tests (after installing requirements.txt)
@@ -116,13 +121,20 @@ pytest -v
 ```
 
 ### Run evaluation on `test_questions.csv`
-Start the API server, place `test_questions.csv` in the project root, and run:
+Evaluation separates automated API collection from human correctness review so generated answers are never automatically marked `correct` and `results.csv` only contains the 6 contract-permitted outcomes (`correct`, `partially_correct`, `incorrect`, `correct_refusal`, `wrong_refusal`, `missed_refusal`):
+
+1. **Collect API responses** (writes `evaluation_review.csv` with blank `outcome` for human review):
 ```bash
-python scripts/evaluate.py --input test_questions.csv --output results.csv --base-url http://localhost:8000
+python scripts/evaluate.py --mode collect --input test_questions.csv --review evaluation_review.csv --base-url http://localhost:8000
 ```
+2. **Review and classify answers interactively** (validates all 6 allowed outcomes and writes `results.csv`):
+```bash
+python scripts/evaluate.py --mode review --review evaluation_review.csv --output results.csv
+```
+*(Or fill `outcome` and `notes` in `evaluation_review.csv` / a separate `judgements.csv` and run `python scripts/evaluate.py --mode finalize --review evaluation_review.csv --output results.csv`.)*
 
 ### Evaluation Summary
-*(Update these counts after running `scripts/evaluate.py` against your `policies/` and `test_questions.csv`.)*
-- **Correct answers:** pending run
-- **Correct refusals:** pending run
-- **Failures:** pending run
+*(Not yet executed against a live `policies/` pack and `test_questions.csv`.)*
+- **Correct answers:** not yet run
+- **Correct refusals:** not yet run
+- **Failures:** not yet run

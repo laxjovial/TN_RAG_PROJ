@@ -125,6 +125,7 @@ class CacheAndFeedbackStore:
                 evidence_status = excluded.evidence_status,
                 verified_faq = 1,
                 is_stale = 0,
+                created_at = excluded.created_at,
                 last_accessed_at = excluded.last_accessed_at
             """,
             (

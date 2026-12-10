@@ -129,6 +129,25 @@ class PipelineIntegrationTests(unittest.TestCase):
             finally:
                 pipeline.close()
 
+            # Changing embedding model must trigger index rebuild AND invalidate old cache entries.
+            class AlternateModelEmbedder(SemanticTestEmbedder):
+                @property
+                def model_name(self) -> str:
+                    return "test-concept-embedder-v2"
+
+            pipeline_v2 = RAGPipeline(
+                settings=self._make_settings(root),
+                embedder=AlternateModelEmbedder(),
+                generator=gen,
+            )
+            try:
+                res4 = pipeline_v2.ask(q)
+                self.assertFalse(res4.from_cache)
+                self.assertEqual(gen.calls, 3)
+                self.assertEqual(pipeline_v2.index_manager.vector_store.metadata.embedding_model, "test-concept-embedder-v2")
+            finally:
+                pipeline_v2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

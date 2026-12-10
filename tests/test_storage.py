@@ -96,6 +96,28 @@ class StorageTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_updating_existing_cache_entry_refreshes_ttl_created_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = CacheAndFeedbackStore(Path(tmpdir) / "rag.db", max_entries=10, ttl_seconds=100)
+            try:
+                ans = AnswerResult(
+                    question="What is the hotel limit?",
+                    answered=True,
+                    answer="NGN 80,000 per night.",
+                    citations=(Citation("04_travel", "4", "NGN 80,000 per night."),),
+                    evidence_status="sufficient",
+                    kb_version="kb_v1",
+                )
+                store.store_verified_answer(ans, embedding_model="m1", now_ts=1000)
+                # Re-store the same entry later at t=1080; TTL must extend to 1180.
+                store.store_verified_answer(ans, embedding_model="m1", now_ts=1080)
+                hit = store.lookup("What is the hotel limit?", "kb_v1", "m1", now_ts=1150)
+                self.assertIsNotNone(hit)
+                expired = store.lookup("What is the hotel limit?", "kb_v1", "m1", now_ts=1200)
+                self.assertIsNone(expired)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
