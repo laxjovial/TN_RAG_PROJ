@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.errors import KnowledgeIndexError, QuestionValidationError
 from app.generation.answer_service import AnswerService
 from app.generation.gemini_client import GeminiGenerator, GeneratorBackend
 from app.indexing.embedder import EmbeddingBackend, SentenceTransformerEmbedder
@@ -56,9 +57,15 @@ class RAGPipeline:
     def ask(self, question: str) -> AnswerResult:
         """Answer a question using verified cache or the full RAG investigation pipeline."""
         if not isinstance(question, str) or not question.strip():
-            raise ValueError("Question must be a non-empty string.")
+            raise QuestionValidationError(
+                "Question must be a non-empty string.",
+                user_message="Please enter a question. Your question cannot be empty.",
+            )
         if len(question) > 1000:
-            raise ValueError("Question must not exceed 1000 characters.")
+            raise QuestionValidationError(
+                f"Question length {len(question)} exceeds 1000 characters.",
+                user_message="Your question is too long. Please keep it within 1000 characters.",
+            )
 
         metadata = self.ensure_ready(force_rebuild=False)
         self.generator.ensure_configured()
@@ -74,7 +81,7 @@ class RAGPipeline:
         store = self.index_manager.vector_store
         bm25_index = self.index_manager.bm25_index
         if store is None or bm25_index is None:
-            raise RuntimeError("Knowledge base indexes are not initialized.")
+            raise KnowledgeIndexError("Knowledge base indexes are not initialized.")
 
         retriever = HybridRetriever(
             vector_store=store,

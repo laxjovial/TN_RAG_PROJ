@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol, Sequence
 
+from app.errors import ConfigurationError, EmbeddingError
+
 
 class EmbeddingBackend(Protocol):
     """Protocol for pluggable text embedding providers."""
@@ -41,14 +43,19 @@ class SentenceTransformerEmbedder:
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
-            raise RuntimeError(
-                "sentence-transformers is required for local embeddings. "
-                "Install dependencies from requirements.txt."
+            raise ConfigurationError(
+                "sentence-transformers is required for local embeddings. Install dependencies from requirements.txt.",
+                user_message="The assistant is not fully configured. Please contact the administrator.",
             ) from exc
-        self._model = SentenceTransformer(self._model_name)
-        dim = self._model.get_sentence_embedding_dimension()
+        try:
+            self._model = SentenceTransformer(self._model_name)
+            dim = self._model.get_sentence_embedding_dimension()
+        except Exception as exc:
+            raise EmbeddingError(
+                f"Failed to initialize embedding model {self._model_name!r}: {exc}",
+            ) from exc
         if dim is None:
-            raise RuntimeError(f"Could not determine embedding dimension for {self._model_name}")
+            raise EmbeddingError(f"Could not determine embedding dimension for {self._model_name!r}.")
         self._dimension = int(dim)
 
     @property
@@ -67,12 +74,15 @@ class SentenceTransformerEmbedder:
             return []
         self._ensure_loaded()
         assert self._model is not None
-        vectors = self._model.encode(
-            list(texts),
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return [[float(x) for x in row] for row in vectors]
+        try:
+            vectors = self._model.encode(
+                list(texts),
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            return [[float(x) for x in row] for row in vectors]
+        except Exception as exc:
+            raise EmbeddingError(f"Embedding generation failed for model {self._model_name!r}: {exc}") from exc
 
     def embed_query(self, query: str) -> list[float]:
         """Encode a query string with the same model and normalization."""

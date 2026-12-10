@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.errors import KnowledgeBaseError, KnowledgeIndexError
 from app.indexing.bm25_index import BM25Index
 from app.indexing.embedder import EmbeddingBackend
 from app.indexing.vector_store import VectorStore
@@ -56,7 +57,10 @@ class IndexManager:
         """Load existing indexes if compatible, otherwise rebuild and persist them."""
         doc_hashes = scan_markdown_hashes(self.documents_dir)
         if not doc_hashes:
-            raise ValueError(f"No non-empty Markdown documents found in {self.documents_dir}")
+            raise KnowledgeBaseError(
+                f"No non-empty Markdown documents found in {self.documents_dir}",
+                user_message="No policy documents are available yet. Please contact the administrator.",
+            )
 
         expected_kb_version = compute_kb_fingerprint(
             doc_hashes,
@@ -94,7 +98,10 @@ class IndexManager:
             chunk_overlap=self.chunk_overlap,
         )
         if not chunks:
-            raise ValueError("Document chunking produced zero chunks.")
+            raise KnowledgeBaseError(
+                "Document chunking produced zero chunks.",
+                user_message="No readable policy content was found in the documents.",
+            )
 
         vectors = self.embedder.embed_texts([chunk.text for chunk in chunks])
         metadata = IndexMetadata(
@@ -107,7 +114,10 @@ class IndexManager:
         )
 
         store = VectorStore(chunks=chunks, vectors=vectors, metadata=metadata)
-        store.save(self.index_dir)
+        try:
+            store.save(self.index_dir)
+        except OSError as exc:
+            raise KnowledgeIndexError(f"Failed to persist index to {self.index_dir}: {exc}") from exc
         self.vector_store = store
         self.bm25_index = BM25Index(chunks)
         return store

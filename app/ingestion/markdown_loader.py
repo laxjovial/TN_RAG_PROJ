@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+from app.errors import KnowledgeBaseError
 from app.ingestion.kb_version import hash_text
 from app.models import DocumentRecord, DocumentSection
 
@@ -155,13 +156,30 @@ def parse_markdown_document(doc_id: str, raw_text: str, file_path: str = "") -> 
 def load_markdown_directory(documents_dir: Path) -> list[DocumentRecord]:
     """Load and parse all non-empty Markdown files from a directory."""
     if not documents_dir.is_dir():
-        raise FileNotFoundError(f"Documents directory not found: {documents_dir}")
+        raise KnowledgeBaseError(
+            f"Documents directory not found: {documents_dir}",
+            user_message="No policy documents are available yet. Please contact the administrator.",
+        )
 
     records: list[DocumentRecord] = []
-    for path in sorted(documents_dir.glob("*.md")):
+    try:
+        candidates = sorted(documents_dir.glob("*.md"))
+    except OSError as exc:
+        raise KnowledgeBaseError(
+            f"Failed scanning documents directory {documents_dir}: {exc}",
+            user_message="Unable to access the policy documents directory. Please contact the administrator.",
+        ) from exc
+
+    for path in candidates:
         if not path.is_file() or path.name.startswith("."):
             continue
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise KnowledgeBaseError(
+                f"Failed reading Markdown file {path.name}: {exc}",
+                user_message="One or more policy documents could not be read. Please contact the administrator.",
+            ) from exc
         if not raw_text.strip():
             continue
         record = parse_markdown_document(doc_id=path.stem, raw_text=raw_text, file_path=str(path))
@@ -169,5 +187,8 @@ def load_markdown_directory(documents_dir: Path) -> list[DocumentRecord]:
             records.append(record)
 
     if not records:
-        raise ValueError(f"No non-empty Markdown documents found in {documents_dir}")
+        raise KnowledgeBaseError(
+            f"No non-empty Markdown documents found in {documents_dir}",
+            user_message="No policy documents are available yet. Please contact the administrator.",
+        )
     return records

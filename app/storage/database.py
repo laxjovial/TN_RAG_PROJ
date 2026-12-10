@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 
+from app.errors import StorageError
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cache_entries (
@@ -47,8 +49,11 @@ CREATE TABLE IF NOT EXISTS feedback (
 
 def get_connection(db_path: Path) -> sqlite3.Connection:
     """Open a SQLite connection with row access and initialized tables."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA_SQL)
-    return conn
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA_SQL)
+        return conn
+    except (OSError, sqlite3.Error) as exc:
+        raise StorageError(f"Failed to initialize SQLite storage at {db_path}: {exc}") from exc

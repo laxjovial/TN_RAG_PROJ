@@ -7,11 +7,17 @@ import json
 import re
 from typing import Protocol
 
+from app.errors import RAGError
 from app.models import EvidencePackage, RetrievedCandidate
 
 
-class GeneratorError(RuntimeError):
+class GeneratorError(RAGError):
     """Raised when the LLM provider is unconfigured, unreachable, or returns invalid output."""
+
+    status_code = 500
+    default_user_message = (
+        "The assistant is temporarily unable to process your question. Please try again shortly."
+    )
 
 
 @dataclass(frozen=True)
@@ -102,18 +108,30 @@ def parse_llm_json(raw_text: str) -> RawGenerationOutput:
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end <= start:
-            raise GeneratorError("Model returned non-JSON response.") from exc
+            raise GeneratorError(
+                "Model returned non-JSON response.",
+                user_message="The assistant received an invalid response from the model. Please try again.",
+            ) from exc
         try:
             payload = json.loads(text[start : end + 1])
         except json.JSONDecodeError as inner_exc:
-            raise GeneratorError("Model returned malformed JSON response.") from inner_exc
+            raise GeneratorError(
+                "Model returned malformed JSON response.",
+                user_message="The assistant received an invalid response from the model. Please try again.",
+            ) from inner_exc
 
     if not isinstance(payload, dict):
-        raise GeneratorError("Model JSON payload must be an object.")
+        raise GeneratorError(
+            "Model JSON payload must be an object.",
+            user_message="The assistant received an invalid response from the model. Please try again.",
+        )
 
     status = str(payload.get("status", "")).strip().lower()
     if status not in {"answered", "partial", "conflicting", "insufficient"}:
-        raise GeneratorError(f"Unexpected generation status: {status!r}")
+        raise GeneratorError(
+            f"Unexpected generation status: {status!r}",
+            user_message="The assistant received an invalid response from the model. Please try again.",
+        )
 
     answer = str(payload.get("answer", "")).strip()
     raw_citations = payload.get("citations", [])
@@ -133,6 +151,14 @@ def parse_llm_json(raw_text: str) -> RawGenerationOutput:
     return RawGenerationOutput(status=status, answer=answer, citations=citations)
 
 
+def _classify_gemini_exception(exc: Exception) -> str:
+    """Map provider exception text to a safe user-facing message without exposing credentials."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("401", "403", "api key", "api_key", "unauthenticated", "permission")):
+        return "The assistant is not fully configured. Please contact the administrator."
+    return "The assistant is temporarily unable to process your question. Please try again shortly."
+
+
 class GeminiGenerator:
     """Google Gemini generator using the google-genai SDK."""
 
@@ -149,7 +175,10 @@ class GeminiGenerator:
 
     def ensure_configured(self) -> None:
         if not self._api_key or self._api_key == "your_gemini_api_key_here":
-            raise GeneratorError("GEMINI_API_KEY is missing or unconfigured.")
+            raise GeneratorError(
+                "GEMINI_API_KEY is missing or unconfigured.",
+                user_message="The assistant is not fully configured. Please contact the administrator.",
+            )
 
     def _get_client(self):
         self.ensure_configured()
@@ -160,7 +189,8 @@ class GeminiGenerator:
             from google.genai import types
         except ImportError as exc:
             raise GeneratorError(
-                "google-genai package is required. Install dependencies from requirements.txt."
+                "google-genai package is required. Install dependencies from requirements.txt.",
+                user_message="The assistant is not fully configured. Please contact the administrator.",
             ) from exc
         self._client = genai.Client(
             api_key=self._api_key,
@@ -183,9 +213,19 @@ class GeminiGenerator:
                 ),
             )
         except Exception as exc:
-            raise GeneratorError(f"Gemini request failed: {exc}") from exc
+            # Redact the configured API key if an SDK message echoes it.
+            sanitized = str(exc)
+            if self._api_key:
+                sanitized = sanitized.replace(self._api_key, "[REDACTED]")
+            raise GeneratorError(
+                f"Gemini request failed ({type(exc).__name__}): {sanitized}",
+                user_message=_classify_gemini_exception(exc),
+            ) from exc
 
         raw_text = getattr(response, "text", None) or ""
         if not raw_text.strip():
-            raise GeneratorError("Gemini returned an empty response.")
+            raise GeneratorError(
+                "Gemini returned an empty response.",
+                user_message="The assistant received an invalid response from the model. Please try again.",
+            )
         return parse_llm_json(raw_text)
