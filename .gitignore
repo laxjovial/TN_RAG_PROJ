@@ -22,16 +22,20 @@ htmlcov/
 # Generated runtime data & indexes
 data/index/
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 
 # Private policy documents, test questions & generated evaluation files
 # (If submitting evaluation output in a private assignment repo, use `git add -f results.csv`.)
 policies/*.md
+policies/**/*.md
 !policies/.gitkeep
 test_questions.csv
 judgements.csv
-evaluation_review.csv
+evaluation_*.csv
 results.csv
 
 # IDE & OS files

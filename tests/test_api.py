@@ -1,7 +1,8 @@
-"""API contract tests for FastAPI endpoints (requires requirements.txt installed)."""
+"""API contract and error-handling tests for FastAPI endpoints (requires requirements.txt)."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import tempfile
 
@@ -10,7 +11,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
-from app.api import create_app
+from app.api import EMPTY_QUESTION_MESSAGE, LONG_QUESTION_MESSAGE, SAFE_INTERNAL_MESSAGE, create_app
 from app.generation.gemini_client import GeneratorError
 from app.pipeline import RAGPipeline
 from config.settings import Settings
@@ -18,19 +19,40 @@ from tests.test_pipeline import ScriptedGenerator
 from tests.test_retrieval import SemanticTestEmbedder
 
 
-def _build_test_client(tmpdir: str, fail_generator: bool = False) -> TestClient:
-    root = Path(tmpdir)
-    policies = root / "policies"
-    policies.mkdir()
-    (policies / "03_remote_work_policy.md").write_text(
-        "# Remote Work Policy\n\n## 2. Weekly Allowance\nEmployees may work remotely for up to three days per week.\n",
-        encoding="utf-8",
-    )
-    settings = Settings(
+class FailingGenerator:
+    """Generator that fails during configuration or generation with a safe user message."""
+
+    def __init__(
+        self,
+        technical_message: str = "Provider unavailable",
+        user_message: str | None = None,
+    ) -> None:
+        self.technical_message = technical_message
+        self.user_message = user_message
+
+    def ensure_configured(self) -> None:
+        raise GeneratorError(self.technical_message, user_message=self.user_message)
+
+    def generate(self, evidence):
+        raise GeneratorError(self.technical_message, user_message=self.user_message)
+
+
+class UnexpectedGenerator:
+    """Generator that passes configuration checks but raises an unexpected internal error."""
+
+    def ensure_configured(self) -> None:
+        return None
+
+    def generate(self, evidence):
+        raise RuntimeError("internal failure at /srv/private/secret.py")
+
+
+def _make_settings(root: Path, policies: Path, gemini_api_key: str = "test-key") -> Settings:
+    return Settings(
         project_root=root,
         host="127.0.0.1",
         port=8000,
-        gemini_api_key="" if fail_generator else "test-key",
+        gemini_api_key=gemini_api_key,
         gemini_model="gemini-2.5-flash",
         gemini_timeout_seconds=10,
         embedding_model="test-concept-embedder",
@@ -47,17 +69,30 @@ def _build_test_client(tmpdir: str, fail_generator: bool = False) -> TestClient:
         cache_ttl_seconds=3600,
     )
 
-    class FailingGen:
-        def ensure_configured(self) -> None:
-            raise GeneratorError("Provider unavailable")
 
-        def generate(self, evidence):
-            raise GeneratorError("Provider unavailable")
+def _build_test_client(
+    tmpdir: str,
+    generator=None,
+    with_documents: bool = True,
+    raise_server_exceptions: bool = True,
+) -> TestClient:
+    root = Path(tmpdir)
+    policies = root / "policies"
+    policies.mkdir()
+    if with_documents:
+        (policies / "03_remote_work_policy.md").write_text(
+            "# Remote Work Policy\n\n## 2. Weekly Allowance\nEmployees may work remotely for up to three days per week.\n",
+            encoding="utf-8",
+        )
 
-    gen = FailingGen() if fail_generator else ScriptedGenerator()
-    pipeline = RAGPipeline(settings=settings, embedder=SemanticTestEmbedder(), generator=gen)
+    settings = _make_settings(root, policies)
+    pipeline = RAGPipeline(
+        settings=settings,
+        embedder=SemanticTestEmbedder(),
+        generator=generator or ScriptedGenerator(),
+    )
     app = create_app(pipeline=pipeline)
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def test_health_endpoint() -> None:
@@ -80,6 +115,7 @@ def test_ask_answered_and_refused_and_validation() -> None:
             assert data["citations"][0]["doc_id"] == "03_remote_work_policy"
             assert data["citations"][0]["section"] == "2"
 
+            # A legitimate refusal is a normal successful response, not an application error.
             ref_resp = client.post("/ask", json={"question": "Can I bring my dog to the office?"})
             assert ref_resp.status_code == 200
             ref_data = ref_resp.json()
@@ -88,18 +124,101 @@ def test_ask_answered_and_refused_and_validation() -> None:
 
             bad_empty = client.post("/ask", json={"question": "   "})
             assert bad_empty.status_code in (400, 422)
-            assert "error" in bad_empty.json()
+            assert bad_empty.json() == {"error": EMPTY_QUESTION_MESSAGE}
 
             bad_long = client.post("/ask", json={"question": "x" * 1001})
             assert bad_long.status_code in (400, 422)
-            assert "error" in bad_long.json()
+            assert bad_long.json() == {"error": LONG_QUESTION_MESSAGE}
 
 
-def test_ask_returns_500_on_provider_error() -> None:
+def test_ask_returns_safe_500_on_provider_error(caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="app.api")
     with tempfile.TemporaryDirectory() as tmpdir:
-        with _build_test_client(tmpdir, fail_generator=True) as client:
+        with _build_test_client(tmpdir, generator=FailingGenerator("Provider unavailable")) as client:
             resp = client.post("/ask", json={"question": "Can employees work remotely?"})
             assert resp.status_code == 500
             body = resp.json()
-            assert "error" in body
+            assert body == {"error": "The assistant is temporarily unable to process your question. Please try again shortly."}
             assert "Provider unavailable" not in body["error"]
+            assert "Provider unavailable" in caplog.text
+
+
+def test_ask_returns_safe_message_when_configuration_is_missing(caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="app.api")
+    generator = FailingGenerator(
+        "GEMINI_API_KEY is missing for key-id-123",
+        user_message="The assistant is not fully configured. Please contact the administrator.",
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(tmpdir, generator=generator) as client:
+            resp = client.post("/ask", json={"question": "Can employees work remotely?"})
+            assert resp.status_code == 500
+            body = resp.json()
+            assert body == {"error": "The assistant is not fully configured. Please contact the administrator."}
+            assert "key-id-123" not in body["error"]
+            assert "key-id-123" in caplog.text
+
+
+def test_unexpected_internal_error_is_safe_but_logged(caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="app.api")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(
+            tmpdir,
+            generator=UnexpectedGenerator(),
+            raise_server_exceptions=False,
+        ) as client:
+            resp = client.post("/ask", json={"question": "Can employees work remotely?"})
+            assert resp.status_code == 500
+            body = resp.json()
+            assert body == {"error": SAFE_INTERNAL_MESSAGE}
+            assert "/srv/private/secret.py" not in body["error"]
+            assert "/srv/private/secret.py" in caplog.text
+
+
+def test_missing_documents_returns_safe_error_not_refusal(caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="app.api")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(tmpdir, with_documents=False) as client:
+            ask_resp = client.post("/ask", json={"question": "Can employees work remotely?"})
+            assert ask_resp.status_code == 500
+            assert ask_resp.json() == {
+                "error": "No policy documents are available yet. Please contact the administrator."
+            }
+
+            ingest_resp = client.post("/ingest")
+            assert ingest_resp.status_code == 500
+            assert ingest_resp.json() == {
+                "error": "No policy documents are available yet. Please contact the administrator."
+            }
+
+
+def test_ingest_and_faq_contract() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(tmpdir) as client:
+            ingest_resp = client.post("/ingest")
+            assert ingest_resp.status_code == 200
+            ingest_data = ingest_resp.json()
+            assert ingest_data["status"] == "indexed"
+            assert ingest_data["documents"] == ["03_remote_work_policy"]
+            assert ingest_data["chunk_count"] >= 1
+
+            faq_resp = client.get("/faq")
+            assert faq_resp.status_code == 200
+            faq_data = faq_resp.json()
+            assert set(faq_data.keys()) == {"kb_version", "entries"}
+
+
+def test_feedback_validation_uses_consistent_error_shape() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(tmpdir) as client:
+            resp = client.post(
+                "/feedback",
+                json={
+                    "question": "Question",
+                    "answer": "Answer",
+                    "rating": 9,
+                    "relevance": "yes",
+                },
+            )
+            assert resp.status_code == 422
+            assert "error" in resp.json()

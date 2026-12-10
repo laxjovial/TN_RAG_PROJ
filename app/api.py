@@ -1,4 +1,4 @@
-"""FastAPI REST service conforming to API_CONTRACT.md."""
+"""FastAPI REST service implementing the documented API contract."""
 
 from __future__ import annotations
 
@@ -12,11 +12,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 import uvicorn
 
+from app.errors import RAGError
 from app.pipeline import RAGPipeline
 from config.settings import load_settings
 
 
 logger = logging.getLogger(__name__)
+
+SAFE_INTERNAL_MESSAGE = "Something went wrong while processing your question. Please try again later."
+EMPTY_QUESTION_MESSAGE = "Please enter a question. Your question cannot be empty."
+LONG_QUESTION_MESSAGE = "Your question is too long. Please keep it within 1000 characters."
+INVALID_PAYLOAD_MESSAGE = "Invalid request payload. Please check the submitted fields and try again."
 
 
 class AskRequest(BaseModel):
@@ -80,26 +86,49 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
-        logger.warning("Request validation failed on %s: %s", request.url.path, exc.errors())
-        return JSONResponse(
-            status_code=422,
-            content={"error": "Invalid request payload. Provide a non-empty question up to 1000 characters."},
-        )
+        errors = exc.errors()
+        logger.warning("Request validation failed on %s: %s", request.url.path, errors)
+
+        if request.url.path == "/ask":
+            if any(error.get("type") == "string_too_long" for error in errors):
+                message = LONG_QUESTION_MESSAGE
+            else:
+                message = EMPTY_QUESTION_MESSAGE
+        else:
+            message = INVALID_PAYLOAD_MESSAGE
+
+        return JSONResponse(status_code=422, content={"error": message})
+
+    @app.exception_handler(RAGError)
+    async def rag_error_handler(request: Request, exc: RAGError):
+        """Return the safe user message while keeping technical details in server logs."""
+        if exc.status_code >= 500:
+            # Log the sanitized technical message without the chained provider traceback,
+            # which may contain credentials echoed by an upstream SDK.
+            logger.error(
+                "RAG error on %s (%s): %s",
+                request.url.path,
+                type(exc).__name__,
+                exc.technical_message,
+            )
+        else:
+            logger.warning(
+                "RAG request error on %s (%s): %s",
+                request.url.path,
+                type(exc).__name__,
+                exc.technical_message,
+            )
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.user_message})
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
-        safe_msg = str(exc.detail) if exc.status_code < 500 else "Internal server error."
-        if exc.status_code >= 500 and isinstance(exc.detail, str) and exc.detail in {
-            "Service temporarily unavailable while processing your request.",
-            "Failed to rebuild document index.",
-        }:
-            safe_msg = exc.detail
+        safe_msg = str(exc.detail) if exc.status_code < 500 else SAFE_INTERNAL_MESSAGE
         return JSONResponse(status_code=exc.status_code, content={"error": safe_msg})
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         logger.exception("Unhandled exception on %s", request.url.path)
-        return JSONResponse(status_code=500, content={"error": "Internal server error."})
+        return JSONResponse(status_code=500, content={"error": SAFE_INTERNAL_MESSAGE})
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -108,21 +137,7 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
     @app.post("/ask", response_model=AskResponse)
     def ask(payload: AskRequest) -> AskResponse:
         rag = get_pipeline()
-        try:
-            result = rag.ask(payload.question)
-        except ValueError as exc:
-            logger.warning("Invalid /ask request: %s", exc)
-            raise HTTPException(
-                status_code=422,
-                detail="Invalid question. Provide 1 to 1000 non-whitespace characters.",
-            ) from exc
-        except Exception as exc:
-            logger.exception("Error processing /ask request")
-            raise HTTPException(
-                status_code=500,
-                detail="Service temporarily unavailable while processing your request.",
-            ) from exc
-
+        result = rag.ask(payload.question)
         return AskResponse(
             question=result.question,
             answered=result.answered,
@@ -136,14 +151,7 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
     @app.post("/ingest")
     def ingest() -> dict[str, object]:
         rag = get_pipeline()
-        try:
-            metadata = rag.ensure_ready(force_rebuild=True)
-        except Exception as exc:
-            logger.exception("Error processing /ingest request")
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to rebuild document index.",
-            ) from exc
+        metadata = rag.ensure_ready(force_rebuild=True)
         return {
             "status": "indexed",
             "kb_version": metadata.kb_version,
