@@ -23,10 +23,14 @@ SAFE_INTERNAL_MESSAGE = "Something went wrong while processing your question. Pl
 EMPTY_QUESTION_MESSAGE = "Please enter a question. Your question cannot be empty."
 LONG_QUESTION_MESSAGE = "Your question is too long. Please keep it within 1000 characters."
 INVALID_PAYLOAD_MESSAGE = "Invalid request payload. Please check the submitted fields and try again."
+INVALID_SESSION_MESSAGE = "Invalid session identifier. Provide a non-blank session_id or omit it."
 
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=1000)
+    # Optional conversation identifier. Requests without it remain fully
+    # stateless, exactly as in the original API contract.
+    session_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("question")
     @classmethod
@@ -34,6 +38,16 @@ class AskRequest(BaseModel):
         if not value.strip():
             raise ValueError("question must not be empty or whitespace only.")
         return value
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("session_id must not be blank when provided.")
+        return cleaned
 
 
 class CitationResponse(BaseModel):
@@ -47,6 +61,11 @@ class AskResponse(BaseModel):
     answered: bool
     answer: str
     citations: list[CitationResponse]
+    # Backward-compatible additions. They are omitted-safe defaults for existing
+    # clients, which can continue to read only the original four fields.
+    resolved_question: str = ""
+    session_id: str | None = None
+    clarification: str = ""
 
 
 class FeedbackRequest(BaseModel):
@@ -90,7 +109,9 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
         logger.warning("Request validation failed on %s: %s", request.url.path, errors)
 
         if request.url.path == "/ask":
-            if any(error.get("type") == "string_too_long" for error in errors):
+            if any("session_id" in error.get("loc", ()) for error in errors):
+                message = INVALID_SESSION_MESSAGE
+            elif any(error.get("type") == "string_too_long" for error in errors):
                 message = LONG_QUESTION_MESSAGE
             else:
                 message = EMPTY_QUESTION_MESSAGE
@@ -134,10 +155,13 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post("/ask", response_model=AskResponse)
+    @app.post("/ask", response_model=AskResponse, response_model_exclude_defaults=True)
     def ask(payload: AskRequest) -> AskResponse:
         rag = get_pipeline()
-        result = rag.ask(payload.question)
+        result = rag.ask(payload.question, session_id=payload.session_id)
+        # Conversation metadata is only returned for session-aware requests so the
+        # original stateless response contract is byte-for-byte unchanged.
+        session_aware = payload.session_id is not None
         return AskResponse(
             question=result.question,
             answered=result.answered,
@@ -146,6 +170,9 @@ def create_app(pipeline: RAGPipeline | None = None) -> FastAPI:
                 CitationResponse(doc_id=c.doc_id, section=c.section, quote=c.quote)
                 for c in result.citations
             ],
+            resolved_question=result.resolved_question if session_aware else "",
+            session_id=result.session_id if session_aware else None,
+            clarification=result.clarification if session_aware else "",
         )
 
     @app.post("/ingest")

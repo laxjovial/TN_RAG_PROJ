@@ -13,10 +13,36 @@ from app.models import DocumentRecord, DocumentSection
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _NUMBERED_PREFIX_RE = re.compile(r"^[*_\s]*(\d+)(?:\.\d+)*[.):\-\s]+(.+?)[*_\s]*$")
+_PAGE_NUMBER_RE = re.compile(r"^\d{1,3}$")
+_RUNNING_HEADER_MIN_REPEATS = 3
 
 
 def _clean_heading_text(raw_heading: str) -> str:
     return re.sub(r"[*_`]+", "", raw_heading).strip()
+
+
+def _collect_repeated_heading_texts(lines: list[str]) -> set[str]:
+    """Find heading texts repeated often enough to be page headers/footers.
+
+    Markdown converted from paginated PDFs frequently turns every page's running
+    header into a heading. Treating each one as a new section destroys the real
+    section hierarchy, so repeated unnumbered headings are ignored.
+    """
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if _FENCE_RE.match(stripped):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading_match = _HEADING_RE.match(line.rstrip("\n"))
+        if not heading_match:
+            continue
+        cleaned = _clean_heading_text(heading_match.group(2))
+        counts[cleaned] = counts.get(cleaned, 0) + 1
+    return {text for text, count in counts.items() if count >= _RUNNING_HEADER_MIN_REPEATS}
 
 
 def _extract_top_level_section(heading_text: str) -> tuple[str | None, str]:
@@ -34,6 +60,7 @@ def parse_markdown_document(doc_id: str, raw_text: str, file_path: str = "") -> 
     content_hash = hash_text(normalized)
 
     lines = normalized.splitlines(keepends=True)
+    repeated_headings = _collect_repeated_heading_texts(lines)
     in_fence = False
     offset = 0
     doc_title = ""
@@ -61,6 +88,15 @@ def parse_markdown_document(doc_id: str, raw_text: str, file_path: str = "") -> 
 
                 if level == 1 and sec_num is None and not doc_title:
                     doc_title = clean_title
+                    offset += line_len
+                    continue
+
+                # Page numbers and repeated running headers are conversion artefacts,
+                # not document sections.
+                if sec_num is None and _PAGE_NUMBER_RE.match(clean_title):
+                    offset += line_len
+                    continue
+                if sec_num is None and clean_title in repeated_headings:
                     offset += line_len
                     continue
 

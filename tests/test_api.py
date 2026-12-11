@@ -11,8 +11,14 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
-from app.api import EMPTY_QUESTION_MESSAGE, LONG_QUESTION_MESSAGE, SAFE_INTERNAL_MESSAGE, create_app
-from app.generation.gemini_client import GeneratorError
+from app.api import (
+    EMPTY_QUESTION_MESSAGE,
+    INVALID_SESSION_MESSAGE,
+    LONG_QUESTION_MESSAGE,
+    SAFE_INTERNAL_MESSAGE,
+    create_app,
+)
+from app.generation.gemini_client import GeneratorError, RawGenerationOutput
 from app.pipeline import RAGPipeline
 from config.settings import Settings
 from tests.test_pipeline import ScriptedGenerator
@@ -37,6 +43,25 @@ class FailingGenerator:
         raise GeneratorError(self.technical_message, user_message=self.user_message)
 
 
+class UnverifiableCitationGenerator:
+    """Generator that returns an answer whose citation is not in the retrieved evidence."""
+
+    def ensure_configured(self) -> None:
+        return None
+
+    def generate(self, evidence):
+        return RawGenerationOutput(
+            status="answered",
+            answer="Employees may work remotely five days per week.",
+            citations=[
+                {
+                    "evidence_id": "E1",
+                    "quote": "Employees may work remotely five days per week.",
+                }
+            ],
+        )
+
+
 class UnexpectedGenerator:
     """Generator that passes configuration checks but raises an unexpected internal error."""
 
@@ -53,7 +78,7 @@ def _make_settings(root: Path, policies: Path, gemini_api_key: str = "test-key")
         host="127.0.0.1",
         port=8000,
         gemini_api_key=gemini_api_key,
-        gemini_model="gemini-2.5-flash",
+        gemini_model="gemini-3.5-flash-lite",
         gemini_timeout_seconds=10,
         embedding_model="test-concept-embedder",
         documents_dir=policies,
@@ -64,7 +89,6 @@ def _make_settings(root: Path, policies: Path, gemini_api_key: str = "test-key")
         retrieval_top_k=6,
         final_evidence_k=4,
         min_rerank_score=0.20,
-        request_timeout_seconds=30,
         cache_max_entries=100,
         cache_ttl_seconds=3600,
     )
@@ -143,6 +167,21 @@ def test_ask_returns_safe_500_on_provider_error(caplog) -> None:
             assert "Provider unavailable" in caplog.text
 
 
+def test_unverifiable_citation_returns_500_not_a_refusal(caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="app.api")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(
+            tmpdir,
+            generator=UnverifiableCitationGenerator(),
+        ) as client:
+            resp = client.post("/ask", json={"question": "Can employees work remotely five days a week?"})
+            assert resp.status_code == 500
+            body = resp.json()
+            assert set(body.keys()) == {"error"}
+            assert "do not contain information" not in body["error"]
+            assert "grounding verification" in caplog.text
+
+
 def test_ask_returns_safe_message_when_configuration_is_missing(caplog) -> None:
     caplog.set_level(logging.ERROR, logger="app.api")
     generator = FailingGenerator(
@@ -206,6 +245,40 @@ def test_ingest_and_faq_contract() -> None:
             assert faq_resp.status_code == 200
             faq_data = faq_resp.json()
             assert set(faq_data.keys()) == {"kb_version", "entries"}
+
+
+def test_session_aware_ask_returns_context_metadata_and_resolves_follow_up() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with _build_test_client(tmpdir) as client:
+            first = client.post(
+                "/ask",
+                json={
+                    "question": "Can employees work remotely five days a week?",
+                    "session_id": "session-1",
+                },
+            )
+            assert first.status_code == 200
+            first_data = first.json()
+            assert first_data["session_id"] == "session-1"
+            assert first_data["resolved_question"] == "Can employees work remotely five days a week?"
+            assert first_data["answered"] is True
+
+            follow_up = client.post(
+                "/ask",
+                json={"question": "What about four days?", "session_id": "session-1"},
+            )
+            assert follow_up.status_code == 200
+            follow_data = follow_up.json()
+            assert follow_data["question"] == "What about four days?"
+            assert follow_data["resolved_question"] != "What about four days?"
+            assert "work" in follow_data["resolved_question"]
+
+            blank = client.post(
+                "/ask",
+                json={"question": "Anything?", "session_id": "   "},
+            )
+            assert blank.status_code in (400, 422)
+            assert blank.json() == {"error": INVALID_SESSION_MESSAGE}
 
 
 def test_feedback_validation_uses_consistent_error_shape() -> None:

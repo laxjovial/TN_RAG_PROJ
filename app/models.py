@@ -105,3 +105,8 @@ class AnswerResult:
     evidence_status: EvidenceStatus = "insufficient"
     kb_version: str = ""
     from_cache: bool = False
+    # Backward-compatible extensions: the original question is always preserved,
+    # while the context-resolved question and clarification are exposed separately.
+    resolved_question: str = ""
+    session_id: str | None = None
+    clarification: str = ""

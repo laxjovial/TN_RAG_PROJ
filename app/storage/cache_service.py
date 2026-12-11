@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import json
 from pathlib import Path
+import threading
 import time
 
 from app.models import AnswerResult, Citation
@@ -29,23 +30,26 @@ class CacheAndFeedbackStore:
         self.max_entries = max_entries
         self.ttl_seconds = ttl_seconds
         self._conn = get_connection(db_path)
+        self._lock = threading.RLock()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def invalidate_for_kb_change(self, current_kb_version: str, current_embedding_model: str) -> int:
         """Mark cached entries from any older KB version or embedding model as stale."""
-        cur = self._conn.execute(
-            """
-            UPDATE cache_entries
-            SET is_stale = 1
-            WHERE is_stale = 0
-              AND (kb_version != ? OR embedding_model != ?)
-            """,
-            (current_kb_version, current_embedding_model),
-        )
-        self._conn.commit()
-        return int(cur.rowcount)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE cache_entries
+                SET is_stale = 1
+                WHERE is_stale = 0
+                  AND (kb_version != ? OR embedding_model != ?)
+                """,
+                (current_kb_version, current_embedding_model),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def lookup(
         self,
@@ -55,6 +59,16 @@ class CacheAndFeedbackStore:
         now_ts: int | None = None,
     ) -> AnswerResult | None:
         """Return a verified, non-stale cached answer matching the current KB and model."""
+        with self._lock:
+            return self._lookup_locked(question, kb_version, embedding_model, now_ts)
+
+    def _lookup_locked(
+        self,
+        question: str,
+        kb_version: str,
+        embedding_model: str,
+        now_ts: int | None = None,
+    ) -> AnswerResult | None:
         norm_q = normalize_question(question)
         now = int(time.time()) if now_ts is None else now_ts
         min_created = now - self.ttl_seconds
@@ -105,45 +119,46 @@ class CacheAndFeedbackStore:
         if not result.answered or result.evidence_status != "sufficient" or not result.citations:
             return False
 
-        now = int(time.time()) if now_ts is None else now_ts
-        norm_q = normalize_question(result.question)
-        citations_json = json.dumps([asdict(c) for c in result.citations])
+        with self._lock:
+            now = int(time.time()) if now_ts is None else now_ts
+            norm_q = normalize_question(result.question)
+            citations_json = json.dumps([asdict(c) for c in result.citations])
 
-        self._conn.execute(
-            """
-            INSERT INTO cache_entries (
-                normalized_question, original_question, kb_version, embedding_model,
-                answered, answer, citations_json, evidence_status,
-                verified_faq, is_stale, hit_count, created_at, last_accessed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
-            ON CONFLICT(normalized_question, kb_version, embedding_model)
-            DO UPDATE SET
-                original_question = excluded.original_question,
-                answered = excluded.answered,
-                answer = excluded.answer,
-                citations_json = excluded.citations_json,
-                evidence_status = excluded.evidence_status,
-                verified_faq = 1,
-                is_stale = 0,
-                created_at = excluded.created_at,
-                last_accessed_at = excluded.last_accessed_at
-            """,
-            (
-                norm_q,
-                result.question,
-                result.kb_version,
-                embedding_model,
-                1 if result.answered else 0,
-                result.answer,
-                citations_json,
-                result.evidence_status,
-                now,
-                now,
-            ),
-        )
-        self._enforce_size_limit()
-        self._conn.commit()
-        return True
+            self._conn.execute(
+                """
+                INSERT INTO cache_entries (
+                    normalized_question, original_question, kb_version, embedding_model,
+                    answered, answer, citations_json, evidence_status,
+                    verified_faq, is_stale, hit_count, created_at, last_accessed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
+                ON CONFLICT(normalized_question, kb_version, embedding_model)
+                DO UPDATE SET
+                    original_question = excluded.original_question,
+                    answered = excluded.answered,
+                    answer = excluded.answer,
+                    citations_json = excluded.citations_json,
+                    evidence_status = excluded.evidence_status,
+                    verified_faq = 1,
+                    is_stale = 0,
+                    created_at = excluded.created_at,
+                    last_accessed_at = excluded.last_accessed_at
+                """,
+                (
+                    norm_q,
+                    result.question,
+                    result.kb_version,
+                    embedding_model,
+                    1 if result.answered else 0,
+                    result.answer,
+                    citations_json,
+                    result.evidence_status,
+                    now,
+                    now,
+                ),
+            )
+            self._enforce_size_limit()
+            self._conn.commit()
+            return True
 
     def _enforce_size_limit(self) -> None:
         if self.max_entries <= 0:

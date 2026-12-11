@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import logging
 from typing import Callable, Protocol
+from uuid import uuid4
 
 from app.errors import RAGError
 from app.models import AnswerResult, IndexMetadata
@@ -45,7 +46,7 @@ class PipelineLike(Protocol):
         """Prepare the knowledge base and return its metadata."""
         ...
 
-    def ask(self, question: str) -> AnswerResult:
+    def ask(self, question: str, session_id: str | None = None) -> AnswerResult:
         """Answer a question using the shared RAG pipeline."""
         ...
 
@@ -68,7 +69,8 @@ def format_answer(result: AnswerResult) -> str:
     lines: list[str] = []
 
     if not result.answered:
-        lines.append("Assistant (no grounded answer):")
+        label = "Assistant (needs clarification):" if result.clarification else "Assistant (no grounded answer):"
+        lines.append(label)
         lines.append(result.answer)
         return "\n".join(lines)
 
@@ -92,8 +94,15 @@ def run(
     pipeline: PipelineLike,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    session_id: str | None = None,
 ) -> int:
-    """Run an interactive question/answer loop against an initialized pipeline."""
+    """Run an interactive question/answer loop against an initialized pipeline.
+
+    All questions in one CLI process share a conversation session so follow-up
+    questions such as "What if it was stolen?" can be resolved. The session is
+    in-memory only and disappears when the process exits.
+    """
+    active_session = session_id or uuid4().hex
     try:
         metadata = pipeline.ensure_ready()
     except RAGError as exc:
@@ -136,7 +145,7 @@ def run(
             continue
 
         try:
-            result = pipeline.ask(question)
+            result = pipeline.ask(question, session_id=active_session)
         except RAGError as exc:
             logger.debug("CLI request failed (%s): %s", type(exc).__name__, exc.technical_message)
             output_fn("")
@@ -160,6 +169,7 @@ def main(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
     verbose: bool = False,
+    session_id: str | None = None,
 ) -> int:
     """CLI entry point: construct the shared pipeline and run the terminal loop."""
     logging.basicConfig(
@@ -180,7 +190,12 @@ def main(
         return 1
 
     try:
-        return run(pipeline, input_fn=input_fn, output_fn=output_fn)
+        return run(
+            pipeline,
+            input_fn=input_fn,
+            output_fn=output_fn,
+            session_id=session_id,
+        )
     except KeyboardInterrupt:
         output_fn("")
         output_fn("Goodbye.")

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import re
 
+from app.indexing.bm25_index import tokenize_for_bm25
 from app.models import EvidencePackage, EvidenceStatus, RetrievedCandidate, TextChunk
+from app.query_understanding import LEAVE_TYPES, QueryUnderstanding, analyze_question
 from app.retrieval.hybrid_retriever import HybridRetriever
 from app.retrieval.reranker import extract_focus_terms, rerank_candidates
 
 
-_CLAUSE_SPLIT_RE = re.compile(r"\s+(?:and also|and|or|while)\s+|;\s+", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s+(?:and also|as well as|and|or|while)\s+|;\s+",
+    re.IGNORECASE,
+)
 _QUALIFIER_MARKERS = (
     "exception", "exceptions", "unless", "except", "subject to",
     "approval", "approved", "eligible", "eligibility", "must", "only if",
@@ -55,6 +60,54 @@ def _has_qualifying_language(candidate: RetrievedCandidate) -> bool:
     return any(marker in low for marker in _QUALIFIER_MARKERS)
 
 
+def _focus_overlap(candidate: RetrievedCandidate, focus_terms: list[str]) -> int:
+    """Count how many of the question's focus terms a passage actually contains."""
+    if not focus_terms:
+        return 0
+    tokens = set(tokenize_for_bm25(candidate.chunk.text))
+    tokens.update(tokenize_for_bm25(candidate.chunk.heading_title))
+    return sum(1 for term in focus_terms if term in tokens)
+
+
+def _document_title(candidate: RetrievedCandidate) -> str:
+    """Recover the document title embedded in the chunk's contextual text."""
+    for line in candidate.chunk.text.splitlines():
+        if line.startswith("Document: "):
+            return line[len("Document: ") :].strip()
+    return candidate.chunk.heading_title
+
+
+# Leave types that are narrower than the generic "leave" question. When the user
+# asks simply "How much leave do I get?", these must not be presented as the
+# default entitlement. Annual leave is the general default and is not in this set.
+_SPECIFIC_LEAVE_TYPES = frozenset(LEAVE_TYPES - {"annual"})
+
+
+def _title_tokens(candidate: RetrievedCandidate) -> set[str]:
+    return set(tokenize_for_bm25(_document_title(candidate)))
+
+
+def _is_leave_document(candidate: RetrievedCandidate) -> bool:
+    return "leave" in _title_tokens(candidate)
+
+
+def _is_generic_leave_document(candidate: RetrievedCandidate) -> bool:
+    """True when the document is an annual/ordinary leave policy.
+
+    Generic "leave" defaults to annual leave; parental, sick, study and similar
+    documents are specific leave types and are handled separately.
+    """
+    tokens = _title_tokens(candidate)
+    if "leave" not in tokens:
+        return False
+    return bool(tokens & {"annual", "holiday", "vacation", "paid"})
+
+
+def _is_other_specific_leave(candidate: RetrievedCandidate) -> bool:
+    tokens = _title_tokens(candidate) | set(tokenize_for_bm25(candidate.chunk.heading_title))
+    return bool(tokens & _SPECIFIC_LEAVE_TYPES)
+
+
 class EvidenceInvestigator:
     """Runs bounded multi-stage retrieval, cross-document exception lookup, and sufficiency checks."""
 
@@ -75,7 +128,12 @@ class EvidenceInvestigator:
         reranked: list[RetrievedCandidate],
         focus_terms: list[str],
     ) -> list[RetrievedCandidate]:
-        """Select top evidence while reserving bounded room for cross-doc qualifiers/exceptions."""
+        """Select top evidence and append bounded cross-doc qualifiers.
+
+        Qualifiers never displace primary evidence. A directly relevant section can share a
+        document with the top-ranked passage, so treating every same-document section as
+        redundant can discard the passage that actually answers the question.
+        """
         primary = [c for c in reranked if c.rerank_score >= self.min_rerank_score]
         if not primary:
             return []
@@ -85,7 +143,7 @@ class EvidenceInvestigator:
         primary_doc = selected[0].chunk.doc_id
 
         # Look for qualifying/restrictive/contradictory passages in other documents or sections
-        # that share topic focus terms even if they ranked slightly below redundant primary chunks.
+        # that share topic focus terms even if they ranked slightly below the primary evidence.
         qualifier_floor = self.min_rerank_score * 0.70
         secondary_qualifiers: list[RetrievedCandidate] = []
         for cand in reranked:
@@ -101,23 +159,23 @@ class EvidenceInvestigator:
                 secondary_qualifiers.append(cand)
 
         if secondary_qualifiers and self.final_evidence_k >= 2:
-            # Prefer a different document first, then different sections.
+            # Prefer a different document, then passages that actually contain the
+            # question's focus terms (for example the approval clause), then score.
             secondary_qualifiers.sort(
-                key=lambda c: (c.chunk.doc_id != primary_doc, c.rerank_score),
+                key=lambda c: (
+                    c.chunk.doc_id != primary_doc,
+                    _focus_overlap(c, focus_terms),
+                    c.rerank_score,
+                ),
                 reverse=True,
             )
             max_reserved = min(2, max(1, self.final_evidence_k // 3))
+            max_total = self.final_evidence_k + max_reserved
             for qualifier in secondary_qualifiers[:max_reserved]:
-                if len(selected) < self.final_evidence_k:
-                    selected.append(qualifier)
-                    selected_ids.add(qualifier.chunk.chunk_id)
-                else:
-                    # Replace the lowest-scoring redundant primary-doc chunk (keep rank 0 intact).
-                    for replace_idx in range(len(selected) - 1, 0, -1):
-                        if selected[replace_idx].chunk.doc_id == primary_doc:
-                            selected[replace_idx] = qualifier
-                            selected_ids.add(qualifier.chunk.chunk_id)
-                            break
+                if len(selected) >= max_total:
+                    break
+                selected.append(qualifier)
+                selected_ids.add(qualifier.chunk.chunk_id)
 
         return selected
 
@@ -153,9 +211,15 @@ class EvidenceInvestigator:
                     )
         return expanded
 
-    def investigate(self, question: str) -> EvidencePackage:
+    def investigate(
+        self,
+        question: str,
+        understanding: QueryUnderstanding | None = None,
+    ) -> EvidencePackage:
         """Gather, rerank, expand, and evaluate policy evidence for a question."""
-        subqueries = decompose_question(question)
+        understanding = understanding or analyze_question(question)
+        retrieval_question = understanding.retrieval_query or question
+        subqueries = decompose_question(retrieval_question)
         candidate_pool: dict[str, RetrievedCandidate] = {}
 
         # Stage 1: Global hybrid retrieval across all subqueries.
@@ -164,11 +228,49 @@ class EvidenceInvestigator:
             for hit in hits:
                 _merge_candidate(candidate_pool, hit)
 
-        initial_reranked = rerank_candidates(question, list(candidate_pool.values()))
+        initial_reranked = rerank_candidates(retrieval_question, list(candidate_pool.values()))
+        focus_terms = list(understanding.focus_terms) or extract_focus_terms(retrieval_question)
 
-        # Stage 2: Always run a bounded qualifying/exception/contradiction follow-up across the KB
-        # whenever Stage 1 finds plausible domain candidates, even if primary passages lack trigger words.
-        focus_terms = extract_focus_terms(question)
+        preferred_doc_ids: tuple[str, ...] = ()
+        preferred_heading_terms: tuple[str, ...] = ()
+
+        # A bare "leave" question is ambiguous. Use the strongest retrieved leave
+        # document as the likely subject, but only after retrieval has identified it
+        # from the corpus. Then look for that document's entitlement/eligibility
+        # headings instead of mixing unrelated leave types.
+        if understanding.ambiguous_leave and initial_reranked:
+            # Prefer the ordinary/annual leave document. Only if the corpus has no
+            # such document fall back to the strongest leave document retrieved.
+            anchor = next(
+                (c for c in initial_reranked if _is_generic_leave_document(c)),
+                None,
+            ) or next((c for c in initial_reranked if _is_leave_document(c)), None)
+            if anchor is not None:
+                preferred_doc_ids = (anchor.chunk.doc_id,)
+                doc_headings = {
+                    c.heading_title
+                    for c in self.retriever.vector_store.chunks
+                    if c.doc_id == anchor.chunk.doc_id
+                    and any(term in c.heading_title.lower() for term in ("entitle", "eligib"))
+                }
+                preferred_heading_terms = tuple(sorted(doc_headings))
+                extra_query = " ".join(
+                    part
+                    for part in (
+                        retrieval_question,
+                        _document_title(anchor),
+                        " ".join(preferred_heading_terms),
+                    )
+                    if part
+                )
+                for hit in self.retriever.retrieve(extra_query, top_k=self.retrieval_top_k):
+                    _merge_candidate(candidate_pool, hit)
+
+        # Stage 2: run a bounded qualifying/exception/contradiction follow-up across
+        # the KB whenever Stage 1 finds plausible domain candidates. These passages
+        # are kept in a separate qualifier pool so the broad follow-up query can never
+        # outrank or displace evidence retrieved for the user's actual question.
+        qualifier_pool: dict[str, RetrievedCandidate] = {}
         if initial_reranked and focus_terms and initial_reranked[0].rerank_score >= (self.min_rerank_score * 0.75):
             followup_query = (
                 " ".join(focus_terms[:5])
@@ -176,14 +278,42 @@ class EvidenceInvestigator:
             )
             followup_k = max(6, self.retrieval_top_k)
             for hit in self.retriever.retrieve(followup_query, top_k=followup_k):
-                _merge_candidate(candidate_pool, hit)
+                if hit.chunk.chunk_id not in candidate_pool:
+                    _merge_candidate(qualifier_pool, hit)
 
-        reranked = rerank_candidates(question, list(candidate_pool.values()))
+        primary_reranked = rerank_candidates(
+            retrieval_question,
+            list(candidate_pool.values()),
+            preferred_doc_ids=preferred_doc_ids,
+            preferred_heading_terms=preferred_heading_terms,
+        )
+        qualifier_reranked = (
+            rerank_candidates(retrieval_question, list(qualifier_pool.values()))
+            if qualifier_pool
+            else []
+        )
+
+        # Keep the ambiguous leave answer focused on ordinary/annual leave: other
+        # leave types share the word "leave" but are not the user's subject.
+        if understanding.ambiguous_leave and preferred_doc_ids:
+            preferred = preferred_doc_ids[0]
+            primary_reranked = [
+                cand
+                for cand in primary_reranked
+                if cand.chunk.doc_id == preferred or not _is_other_specific_leave(cand)
+            ]
+            qualifier_reranked = [
+                cand
+                for cand in qualifier_reranked
+                if cand.chunk.doc_id == preferred or not _is_other_specific_leave(cand)
+            ]
+
+        reranked = primary_reranked + qualifier_reranked
         top_candidates = self._select_diverse_evidence(reranked, focus_terms)
 
         if not top_candidates:
             return EvidencePackage(
-                question=question,
+                question=retrieval_question,
                 subqueries=tuple(subqueries),
                 candidates=tuple(reranked[:2]),
                 status="insufficient",
@@ -195,8 +325,8 @@ class EvidenceInvestigator:
             self.retriever.vector_store.chunks,
         )
 
-        combined_text = " ".join(c.chunk.text.lower() for c in expanded)
-        covered_terms = [t for t in focus_terms if t in combined_text]
+        combined_tokens = set(tokenize_for_bm25(" ".join(c.chunk.text for c in expanded)))
+        covered_terms = [t for t in focus_terms if t in combined_tokens]
         coverage_ratio = (len(covered_terms) / len(focus_terms)) if focus_terms else 1.0
 
         status: EvidenceStatus = "sufficient"
@@ -208,8 +338,14 @@ class EvidenceInvestigator:
             status = "insufficient"
             notes = "Weak overlap between question focus terms and retrieved passages."
 
+        if understanding.ambiguous_leave:
+            notes = (
+                "The question uses generic 'leave'; evidence was focused on the identified "
+                "leave document. Explain the available tiers and ask which applies."
+            )
+
         return EvidencePackage(
-            question=question,
+            question=retrieval_question,
             subqueries=tuple(subqueries),
             candidates=tuple(expanded),
             status=status,

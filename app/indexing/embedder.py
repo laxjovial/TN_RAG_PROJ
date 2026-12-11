@@ -49,7 +49,12 @@ class SentenceTransformerEmbedder:
             ) from exc
         try:
             self._model = SentenceTransformer(self._model_name)
-            dim = self._model.get_sentence_embedding_dimension()
+            # sentence-transformers >= 5 renamed this method; keep a fallback for older
+            # supported releases while avoiding the deprecation warning on current ones.
+            if hasattr(self._model, "get_embedding_dimension"):
+                dim = self._model.get_embedding_dimension()
+            else:  # pragma: no cover - compatibility path for older releases
+                dim = self._model.get_sentence_embedding_dimension()
         except Exception as exc:
             raise EmbeddingError(
                 f"Failed to initialize embedding model {self._model_name!r}: {exc}",

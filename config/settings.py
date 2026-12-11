@@ -70,9 +70,13 @@ class Settings:
     retrieval_top_k: int
     final_evidence_k: int
     min_rerank_score: float
-    request_timeout_seconds: int
     cache_max_entries: int
     cache_ttl_seconds: int
+    gemini_max_retries: int = 2
+    gemini_retry_base_delay_seconds: float = 0.5
+    gemini_total_deadline_seconds: float = 40.0
+    conversation_max_turns: int = 8
+    conversation_max_sessions: int = 500
 
 
 def load_settings(project_root: Path | None = None) -> Settings:
@@ -92,13 +96,37 @@ def load_settings(project_root: Path | None = None) -> Settings:
     if chunk_overlap < 0 or chunk_overlap >= chunk_size:
         raise ValueError("CHUNK_OVERLAP_CHARS must be >= 0 and smaller than CHUNK_SIZE_CHARS.")
 
+    max_retries = _get_int("GEMINI_MAX_RETRIES", 2)
+    retry_delay = _get_float("GEMINI_RETRY_BASE_DELAY_SECONDS", 0.5)
+    gemini_timeout = _get_int("GEMINI_TIMEOUT_SECONDS", 30)
+    total_deadline = _get_float("GEMINI_TOTAL_DEADLINE_SECONDS", 40.0)
+    conversation_max_turns = _get_int("CONVERSATION_MAX_TURNS", 8)
+    conversation_max_sessions = _get_int("CONVERSATION_MAX_SESSIONS", 500)
+    if max_retries < 0:
+        raise ValueError("GEMINI_MAX_RETRIES must be zero or greater.")
+    if retry_delay < 0:
+        raise ValueError("GEMINI_RETRY_BASE_DELAY_SECONDS must be zero or greater.")
+    if gemini_timeout <= 0:
+        raise ValueError("GEMINI_TIMEOUT_SECONDS must be positive.")
+    if total_deadline <= 0 or total_deadline >= 60:
+        raise ValueError(
+            "GEMINI_TOTAL_DEADLINE_SECONDS must be greater than 0 and under 60 "
+            "seconds so that a request cannot exceed the API contract limit."
+        )
+    if gemini_timeout > total_deadline:
+        raise ValueError("GEMINI_TIMEOUT_SECONDS must not exceed GEMINI_TOTAL_DEADLINE_SECONDS.")
+    if conversation_max_turns < 1:
+        raise ValueError("CONVERSATION_MAX_TURNS must be at least 1.")
+    if conversation_max_sessions < 1:
+        raise ValueError("CONVERSATION_MAX_SESSIONS must be at least 1.")
+
     return Settings(
         project_root=root,
         host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
         port=_get_int("PORT", 8000),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
-        gemini_timeout_seconds=_get_int("GEMINI_TIMEOUT_SECONDS", 30),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        gemini_timeout_seconds=gemini_timeout,
         embedding_model=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip() or "all-MiniLM-L6-v2",
         documents_dir=resolve_path("DOCUMENTS_DIR", "policies"),
         index_dir=resolve_path("INDEX_DIR", "data/index"),
@@ -108,7 +136,11 @@ def load_settings(project_root: Path | None = None) -> Settings:
         retrieval_top_k=_get_int("RETRIEVAL_TOP_K", 8),
         final_evidence_k=_get_int("FINAL_EVIDENCE_K", 5),
         min_rerank_score=_get_float("MIN_RERANK_SCORE", 0.15),
-        request_timeout_seconds=_get_int("REQUEST_TIMEOUT_SECONDS", 55),
         cache_max_entries=_get_int("CACHE_MAX_ENTRIES", 500),
         cache_ttl_seconds=_get_int("CACHE_TTL_SECONDS", 604800),
+        gemini_max_retries=max_retries,
+        gemini_retry_base_delay_seconds=retry_delay,
+        gemini_total_deadline_seconds=total_deadline,
+        conversation_max_turns=conversation_max_turns,
+        conversation_max_sessions=conversation_max_sessions,
     )

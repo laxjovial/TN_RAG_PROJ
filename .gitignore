@@ -28,15 +28,17 @@ data/index/
 *.sqlite
 *.sqlite3
 
-# Private policy documents, test questions & generated evaluation files
-# (If submitting evaluation output in a private assignment repo, use `git add -f results.csv`.)
-policies/*.md
-policies/**/*.md
-!policies/.gitkeep
-test_questions.csv
+# The ten supplied policy documents are part of the submission and stay tracked.
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Internal evaluation working files and provenance artifacts.
+# The submitted deliverables (test_questions.csv and results.csv) are tracked.
 judgements.csv
 evaluation_*.csv
-results.csv
+evaluation_*.jsonl
 
 # IDE & OS files
 .vscode/

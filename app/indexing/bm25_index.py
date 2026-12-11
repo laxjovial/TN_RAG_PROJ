@@ -1,4 +1,9 @@
-"""BM25 keyword index over text chunks."""
+"""BM25 keyword index over text chunks.
+
+Tokens are canonicalised before indexing and querying so that ordinary English
+inflections (``lost``/``loss``/``lose``, ``days``/``day``) match the same term.
+The canonical form is only used for matching; source text is never rewritten.
+"""
 
 from __future__ import annotations
 
@@ -11,13 +16,80 @@ from app.models import TextChunk
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)*")
 
+# Irregular forms that suffix stripping cannot unify. This is a small general
+# English lexicon, not a document- or question-specific keyword list.
+_IRREGULAR_TOKENS: dict[str, str] = {
+    "lost": "lose",
+    "loss": "lose",
+    "losses": "lose",
+    "loses": "lose",
+    "losing": "lose",
+    "stolen": "steal",
+    "stole": "steal",
+    "stealing": "steal",
+    "theft": "steal",
+    "thief": "steal",
+    "thieves": "steal",
+    "paid": "pay",
+    "leaves": "leave",
+    "left": "leave",
+    "kept": "keep",
+    "bought": "buy",
+    "made": "make",
+    "gave": "give",
+    "given": "give",
+    "took": "take",
+    "taken": "take",
+    "wrote": "write",
+    "written": "write",
+    "submitted": "submit",
+    "submitting": "submit",
+    "forgot": "forget",
+    "forgotten": "forget",
+    "approval": "approve",
+    "approvals": "approve",
+    "eligibility": "eligible",
+    "eligibilities": "eligible",
+    "entitlement": "entitle",
+    "entitlements": "entitle",
+}
+
+
+def canonicalize_token(token: str) -> str:
+    """Reduce a token to a stable matching form without stemming numbers."""
+    token = token.lower()
+    if token in _IRREGULAR_TOKENS:
+        return _IRREGULAR_TOKENS[token]
+    if token.isdigit() or any(ch.isdigit() for ch in token):
+        return token
+
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith(("ches", "shes", "xes", "zes", "ses")):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    if len(token) > 5 and token.endswith("ing"):
+        base = token[:-3]
+        if len(base) > 2 and base[-1] == base[-2]:
+            base = base[:-1]
+        return base
+    if len(token) > 4 and token.endswith("ed"):
+        base = token[:-2]
+        if len(base) > 2 and base[-1] == base[-2]:
+            base = base[:-1]
+        if len(base) > 1 and base.endswith("i"):
+            base = base[:-1] + "y"
+        return base
+    return token
+
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Tokenize text while preserving numbers and normalizing formatted figures like 80,000."""
+    """Tokenize text, normalise formatted figures, and canonicalise inflections."""
     tokens: list[str] = []
     for raw in _TOKEN_RE.findall(text.lower()):
         cleaned = raw.replace(",", "")
-        tokens.append(cleaned)
+        tokens.append(canonicalize_token(cleaned))
     return tokens
 
 
@@ -29,9 +101,10 @@ class BM25Index:
         self._k1 = k1
         self._b = b
         self._corpus_tokens = [tokenize_for_bm25(chunk.text) for chunk in chunks]
+        # Always build fallback statistics. They are also used when rank_bm25 is available
+        # but returns no positive scores, e.g. BM25Okapi's zero IDF on very small corpora.
+        self._doc_freqs, self._idf, self._avg_len = self._build_fallback_stats()
         self._backend = self._build_rank_bm25()
-        if self._backend is None:
-            self._doc_freqs, self._idf, self._avg_len = self._build_fallback_stats()
 
     def _build_rank_bm25(self):
         if not self._corpus_tokens:
@@ -70,6 +143,10 @@ class BM25Index:
 
         if self._backend is not None:
             raw_scores = [float(s) for s in self._backend.get_scores(query_tokens)]
+            if not any(score > 0.0 for score in raw_scores):
+                # BM25Okapi can assign zero IDF to every query term in tiny corpora.
+                # Fall back to the clamped-IDF scorer rather than returning no evidence.
+                raw_scores = self._score_fallback(query_tokens)
         else:
             raw_scores = self._score_fallback(query_tokens)
 

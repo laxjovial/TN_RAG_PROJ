@@ -63,6 +63,7 @@ class FakePipeline:
         self.responses = list(responses or [])
         self.ready_error = ready_error
         self.questions: list[str] = []
+        self.session_ids: list[str | None] = []
         self.closed = False
 
     def ensure_ready(self, force_rebuild: bool = False) -> IndexMetadata:
@@ -70,8 +71,9 @@ class FakePipeline:
             raise self.ready_error
         return METADATA
 
-    def ask(self, question: str) -> AnswerResult:
+    def ask(self, question: str, session_id: str | None = None) -> AnswerResult:
         self.questions.append(question)
+        self.session_ids.append(session_id)
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -187,6 +189,18 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("/srv/secret.py", output)
         self.assertIn("/srv/secret.py", "\n".join(logs.output))
 
+    def test_all_questions_share_one_conversation_session(self) -> None:
+        pipeline = FakePipeline(responses=[ANSWER, REFUSAL])
+        code, _output = self._run(
+            ["How much annual leave do I get?", "Can I bring my dog?", "exit"],
+            pipeline,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(pipeline.session_ids), 2)
+        self.assertTrue(pipeline.session_ids[0])
+        self.assertEqual(pipeline.session_ids[0], pipeline.session_ids[1])
+
     def test_question_validation_error_uses_safe_message(self) -> None:
         pipeline = FakePipeline(
             responses=[
@@ -270,7 +284,7 @@ class CliTests(unittest.TestCase):
                 host="127.0.0.1",
                 port=8000,
                 gemini_api_key="test-key",
-                gemini_model="gemini-2.5-flash",
+                gemini_model="gemini-3.5-flash-lite",
                 gemini_timeout_seconds=10,
                 embedding_model="test-concept-embedder",
                 documents_dir=policies,
@@ -281,7 +295,6 @@ class CliTests(unittest.TestCase):
                 retrieval_top_k=6,
                 final_evidence_k=4,
                 min_rerank_score=0.20,
-                request_timeout_seconds=30,
                 cache_max_entries=100,
                 cache_ttl_seconds=3600,
             )

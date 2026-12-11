@@ -27,6 +27,16 @@ establish an answer, the assistant refuses instead of guessing.
 ### What the system can do
 
 - Answer policy questions with document/section citations and exact quotations.
+- Normalise ordinary inflections (`lost`/`loss`/`lose`) and correct likely typos against corpus
+  vocabulary without changing the user's original wording.
+- Resolve short follow-up questions inside an optional conversation session, while keeping every
+  factual answer grounded in freshly retrieved evidence.
+- Ask a concise clarification when a question is structurally ambiguous (for example, generic
+  “leave” without a leave type) instead of merging unrelated policies.
+- Summarise the indexed knowledge base from document titles and section headings without inventing
+  document contents.
+- Apply numerical rules supplied in evidence (percentages, thresholds, durations) and show the
+  calculation when the question provides the required inputs.
 - Refuse when the retrieved evidence is insufficient.
 - Flag partial or conflicting evidence and advise escalation.
 - Cache only verified, citation-backed answers for the current knowledge-base version.
@@ -40,6 +50,11 @@ establish an answer, the assistant refuses instead of guessing.
   checked by a human when the answer matters.
 - It is not a web frontend, a multi-tenant service, or an authenticated API.
 - It does not scan nested directories for documents (only top-level `*.md` files).
+- It does not read PDF or DOCX files directly. PDFs must be converted to Markdown outside the
+  application; conversion quality is investigated in
+  [`docs/pdf_markdown_investigation.md`](docs/pdf_markdown_investigation.md).
+- Conversation history is in-memory and per process. It is used only to resolve references such as
+  “it” or “that”; previous answers are never treated as evidence.
 
 ### Reusable engine vs. deployment
 
@@ -56,21 +71,28 @@ TN_RAG_PROJ/
 ├── app/
 │   ├── api.py                 # FastAPI REST service
 │   ├── cli.py                 # Interactive terminal interface
+│   ├── conversation.py        # Bounded in-memory session context
 │   ├── pipeline.py            # Shared RAG orchestration
+│   ├── query_understanding.py # Deterministic normalisation, ambiguity, overview detection
 │   ├── errors.py              # Structured application errors
 │   ├── models.py              # Shared domain models
-│   ├── generation/            # Gemini client, prompt, citation verification
+│   ├── generation/            # Gemini client, prompt, citation verification, KB overview
 │   ├── indexing/              # Embeddings, BM25, vector store, index lifecycle
 │   ├── ingestion/             # Markdown loader, chunker, KB fingerprint
 │   ├── retrieval/             # Hybrid retrieval, reranker, evidence investigator
 │   └── storage/               # SQLite cache, FAQ, feedback
 ├── config/settings.py         # Environment configuration
 ├── data/                      # Generated indexes and SQLite database (ignored by git)
+├── docs/
+│   ├── pdf_markdown_investigation.md  # PDF vs Markdown conversion findings
+│   └── requirements_traceability.md   # Goal-to-code-to-test-to-verification mapping
 ├── policies/                  # Your Markdown documents (ignored by git)
 ├── scripts/
 │   ├── ingest.py              # Build/refresh the indexes
 │   └── evaluate.py            # Collect, review, and finalize evaluation results
 ├── tests/
+├── test_questions.csv         # Supplied 15-question evaluation set
+├── results.csv                # Final scored evaluation deliverable
 ├── .env.example
 ├── requirements.txt
 └── README.md
@@ -88,11 +110,14 @@ metadata compatibility**, not proof that every part of this application has been
 every version.
 
 **Actually executed in the development environment:** the complete deterministic test suite
-(**54 passed**) on **CPython 3.14.4**, including 46 standard-library tests and 8 FastAPI
-`TestClient` API tests. The API tests used stub embedders/generators and lightweight test
-dependencies (`fastapi`, `uvicorn`, `httpx`, `pytest`). Live `all-MiniLM-L6-v2` embeddings and
-live Gemini calls were **not executed** because the model/`sentence-transformers` and
-`google-genai` were not installed and no API key was supplied. See
+(**97 passed**) on **CPython 3.14.4**, including 87 standard-library tests and 10 FastAPI
+`TestClient` API tests. The automated tests use deterministic stub embedders/generators and need
+no network, model download, or Gemini key.
+
+Separately, the development environment was verified with the live local
+`all-MiniLM-L6-v2` embedding model and live Gemini generation (`gemini-3.5-flash-lite`) against a
+private policy pack. Those live checks are intentionally not part of the automated suite because
+they require a model download and provider credentials. See
 [Testing and evaluation](#10-testing-and-evaluation).
 
 ### Install
@@ -101,8 +126,21 @@ live Gemini calls were **not executed** because the model/`sentence-transformers
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
+
+# CPU-only PyTorch (recommended unless you intentionally want a CUDA build)
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+
 pip install -r requirements.txt
 ```
+
+If `python3 -m venv` fails with `ensurepip is not available`, install your distribution's venv
+package first (for example, `sudo apt install python3-venv` on Debian/Ubuntu) and recreate the
+environment. A bare `--without-pip` environment can also be bootstrapped with
+[`get-pip.py`](https://bootstrap.pypa.io/get-pip.py), but the distribution package is simpler.
+
+If you have a supported GPU and want the default CUDA-enabled PyTorch build, omit the CPU-only
+`torch` command. The CPU-only build is sufficient for this project; the development environment
+used `torch 2.15.0+cpu` and confirmed that no CUDA packages were installed.
 
 The first run that embeds documents will download the local Sentence Transformers model
 (`all-MiniLM-L6-v2` by default) to the Hugging Face cache. This is a one-time download and does
@@ -117,7 +155,7 @@ cp .env.example .env
 Edit `.env` and set at least:
 
 ```env
-GEMINI_API_KEY=your_actual_gemini_api_key
+GEMINI_API_KEY=your_gemini_api_key_here
 ```
 
 Important settings:
@@ -125,8 +163,11 @@ Important settings:
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEMINI_API_KEY` | *(empty)* | Required at answer time. Never commit it. |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini generation model. |
-| `GEMINI_TIMEOUT_SECONDS` | `30` | Provider request timeout. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini generation model. Model availability varies by account; override this if your key returns a `404` for the model. |
+| `GEMINI_TIMEOUT_SECONDS` | `30` | Timeout for a single provider attempt. |
+| `GEMINI_MAX_RETRIES` | `2` | Bounded retries for transient provider failures only (0 disables retries). |
+| `GEMINI_RETRY_BASE_DELAY_SECONDS` | `0.5` | Base delay for exponential retry backoff. |
+| `GEMINI_TOTAL_DEADLINE_SECONDS` | `40` | Overall provider budget covering every attempt and backoff; must stay under 60 seconds. |
 | `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Local Sentence Transformers embedding model. |
 | `DOCUMENTS_DIR` | `policies` | Directory containing top-level `*.md` files. |
 | `INDEX_DIR` | `data/index` | Persisted index directory. |
@@ -134,9 +175,14 @@ Important settings:
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | API bind address. |
 | `CHUNK_SIZE_CHARS` / `CHUNK_OVERLAP_CHARS` | `700` / `120` | Chunking configuration. |
 | `RETRIEVAL_TOP_K` | `8` | Candidates retrieved per query stage. |
-| `FINAL_EVIDENCE_K` | `5` | Evidence budget passed to generation. |
+| `FINAL_EVIDENCE_K` | `5` | Primary evidence budget; a bounded number of sibling/qualifier passages may be added for context. |
 | `MIN_RERANK_SCORE` | `0.15` | Minimum answer-relevance threshold. |
 | `CACHE_MAX_ENTRIES` / `CACHE_TTL_SECONDS` | `500` / `604800` | Cache size and lifetime. |
+| `CONVERSATION_MAX_TURNS` / `CONVERSATION_MAX_SESSIONS` | `8` / `500` | Bounded in-memory conversation history. |
+
+The model name is intentionally configurable. If your account cannot access the default, use a
+model available to your key and set `GEMINI_MODEL` accordingly. The application does not assume a
+specific provider model beyond that default.
 
 ---
 
@@ -170,6 +216,8 @@ documents into an artificial format. It:
 - Keeps nested subsections such as `### 4.1 Exceptions` inside the parent section `4`.
 - Uses the first consistent heading level for unnumbered sections, numbering them sequentially.
 - Ignores headings inside fenced code blocks (```` ``` ```` or `~~~`).
+- Ignores page-number-only headings and unnumbered headings repeated three or more times, which
+  removes running page headers introduced by PDF-to-Markdown conversion.
 - Stores any meaningful preamble before the first section as section `0`.
 - Preserves character offsets and the original section text for citation verification.
 
@@ -261,9 +309,14 @@ Commands:
 - `Ctrl+C` / end-of-input — exit gracefully
 
 If the evidence is insufficient, the CLI prints `Assistant (no grounded answer):` and the refusal
-text. Provider and configuration failures print a safe message. Technical diagnostics (paths,
-provider exception text, tracebacks) are hidden by default; run
-`python -m app.cli --verbose` when you need them for troubleshooting.
+text. If a follow-up cannot be resolved, it prints `Assistant (needs clarification):`. Provider and
+configuration failures print a safe message. Technical diagnostics (paths, provider exception
+text, tracebacks) are hidden by default; run `python -m app.cli --verbose` when you need them for
+troubleshooting.
+
+All questions in one CLI process share an in-memory conversation session, so a follow-up such as
+“What if it was stolen?” can be resolved against the previous question. Exiting the process clears
+the session.
 
 ### API server
 
@@ -345,8 +398,11 @@ A policy gap is a normal response, not a server error:
 - Every submitted citation must map to an evidence block that was actually retrieved.
 - The quoted text must match the source (normalized Markdown/whitespace is accepted, and the
   returned quote is reconstructed from the source, not from the model's text).
-- If **any** citation is invalid, the whole answer is rejected and returned as a refusal.
+- If **any** citation is invalid, the whole answer is rejected with an HTTP `500` error (an
+  execution/grounding failure, never an `answered: false` refusal).
 - An accepted answer always has at least one non-empty verified citation.
+- An empty or malformed model response is likewise reported as an HTTP `500` error.
+- A refusal is returned only when the retrieved evidence does not contain the answer.
 
 ---
 
@@ -374,8 +430,29 @@ Request:
 {"question": "1 to 1000 non-whitespace characters"}
 ```
 
+An optional, backward-compatible conversation identifier may be supplied:
+
+```json
+{"question": "What if it was stolen?", "session_id": "conversation-123"}
+```
+
 Response fields: `question`, `answered`, `answer`, `citations[]` with `doc_id`, `section`,
-`quote`.
+`quote`. Requests that omit `session_id` keep exactly the original four-field response. When a
+`session_id` is supplied, the response additionally includes `resolved_question`, `session_id`, and
+`clarification` so a client can trace follow-up resolution. The original `question` is always
+preserved.
+
+Example follow-up resolution:
+
+```bash
+curl -s -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What if it was stolen?", "session_id": "demo"}'
+```
+
+The response's `resolved_question` may include the earlier subject (for example, the laptop
+policy). That resolved text is used only for retrieval; the earlier answer is never passed to the
+generator as evidence.
 
 ### `POST /ingest`
 
@@ -411,13 +488,26 @@ include verified, non-stale answers for the current KB version.
 The application distinguishes:
 
 1. **Grounded answer** — `answered: true` with verified citations.
-2. **Legitimate refusal** — `answered: false`, HTTP `200`, because evidence is insufficient.
+2. **Legitimate refusal** — `answered: false`, HTTP `200`, because the retrieved evidence does
+   not contain the answer.
 3. **Invalid request** — HTTP `422`, safe validation message.
-4. **Configuration/infrastructure failure** — HTTP `500`, safe message.
-5. **Unexpected internal error** — HTTP `500`, generic message; technical details are logged.
+4. **Grounding/execution failure** — HTTP `500` when model output is empty, malformed, or cannot
+   be verified against the retrieved evidence. This is never reported as a refusal, because a
+   refusal would falsely look like an honest document gap.
+5. **Configuration/infrastructure failure** — HTTP `500`, safe message.
+6. **Unexpected internal error** — HTTP `500`, generic message; technical details are logged.
 
-A refusal is never converted into an HTTP `500`, and a provider failure is never converted into
-an `answered: false` refusal.
+A genuine refusal is never converted into an HTTP `500`, and a provider or verification failure
+is never converted into an `answered: false` refusal.
+
+Transient provider failures (timeouts, `429`, `5xx`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`) are
+retried up to `GEMINI_MAX_RETRIES` times with exponential backoff. Permanent failures
+(authentication, permission, model-not-found, invalid request) are not retried. All attempts and
+backoff share one overall budget, `GEMINI_TOTAL_DEADLINE_SECONDS` (default `40`, validated to
+stay under `60`). Attempts that could outlive that budget are not started, so the generation
+stage cannot exceed the contract's 60-second request limit; an exhausted budget returns HTTP
+`500`, never a refusal. Technical diagnostics remain in server logs and the configured API key
+is redacted from logged provider messages.
 
 ### User-facing messages
 
@@ -462,6 +552,8 @@ python -m unittest \
   tests.test_settings \
   tests.test_ingestion \
   tests.test_indexing \
+  tests.test_query_understanding \
+  tests.test_conversation \
   tests.test_retrieval \
   tests.test_generation \
   tests.test_storage \
@@ -479,18 +571,20 @@ pytest -v
 
 `tests/test_api.py` uses FastAPI `TestClient` with stub embedders/generators. Live
 `sentence-transformers` embeddings and live Gemini calls are not part of the automated unit
-suite.
+suite. A goal-by-goal mapping of code, tests, and verified results is in
+[`docs/requirements_traceability.md`](docs/requirements_traceability.md).
 
 ### Current verified status in this environment
 
 | Check | Status |
 |---|---|
-| Standard-library tests (settings, ingestion, indexing, retrieval, generation, storage, pipeline, evaluation, CLI, ingest script) | **46 passed** on CPython 3.14.4 |
-| FastAPI API tests (`TestClient`, stub models) | **8 passed** on CPython 3.14.4 |
-| Full deterministic suite | **54 passed, 1 warning** (Starlette `httpx` deprecation warning) |
-| Live `all-MiniLM-L6-v2` embedding | **NOT RUN** — model not downloaded / `sentence-transformers` not installed |
-| Live Gemini generation | **NOT RUN** — no API key and `google-genai` not installed |
-| Evaluation against a real policy pack | **NOT RUN** — no assignment `test_questions.csv`/documents supplied |
+| Standard-library tests (settings, ingestion, indexing, query understanding, conversation, retrieval, generation, storage, pipeline, evaluation, CLI, ingest script) | **87 passed** on CPython 3.14.4 |
+| FastAPI API tests (`TestClient`, stub models) | **10 passed** on CPython 3.14.4 |
+| Full deterministic suite | **97 passed** on CPython 3.14.4 |
+| Live `all-MiniLM-L6-v2` embedding | **Verified in this environment** — real model loaded, 384-dimensional normalized vectors generated; no reproducible artefact is committed |
+| Live Gemini generation | **Verified in this environment** — real requests succeeded with `gemini-3.5-flash-lite`, including bounded retry of a transient `503`. The evidence is the gitignored evaluation artefacts (`evaluation_raw.jsonl`, `evaluation_retry_id8.jsonl`), not the deterministic suite. |
+| Manual checks against a private policy pack (laptop loss, ambiguous leave, hotel approval, numerical repayment, overview) | **Manual spot checks only** — inspected by hand, with no reproducible artefact retained. Numerical and hotel-approval behaviour is covered by automated regression tests, not live verification. |
+| Evaluation against a real policy pack | **Completed** — 15 questions processed and scored in `results.csv`. Original pass: 10 answered, 4 refusals, 1 execution failure (ID 8, a transient provider error after bounded retries). ID 8 succeeded on retry (`evaluation_retry_id8.jsonl`). ID 7, originally a refusal, answered after a retrieval fix (`evaluation_postfix_id7.jsonl`). Effective outcomes: 12 answered, 3 refusals, 0 unresolved execution failures. Scored outcomes: 10 `correct`, 2 `partially_correct`, 3 `correct_refusal`. IDs 11 and 12 answered in the original run and were not retried. |
 
 For production, install the full `requirements.txt`. For the deterministic tests alone, the
 lightweight subset (`fastapi`, `uvicorn`, `httpx`, `pytest`) is sufficient.
@@ -510,8 +604,18 @@ python scripts/evaluate.py \
   --mode collect \
   --input test_questions.csv \
   --review evaluation_review.csv \
+  --raw-output evaluation_raw.jsonl \
   --base-url http://localhost:8000
 ```
+
+The review CSV has exactly the columns `id,question,answered,answer,citations,outcome,notes`.
+`evaluation_raw.jsonl` preserves one record per question with the complete original API response,
+citation `doc_id`/`section`/`quote` values, and any execution error. Execution failures are marked
+in the review CSV but do not abort the run. If a transient failure is retried, keep the original
+raw record unchanged and record both attempts in a separate provenance file such as
+`evaluation_retry_id8.jsonl`. `--mode finalize` rejects any row still marked as an execution
+failure rather than allowing it to be misclassified as a refusal, printing a one-line diagnostic
+and exiting with status `1`.
 
 2. **Review interactively** and write `results.csv`:
 
@@ -534,7 +638,39 @@ python scripts/evaluate.py \
 The script validates that `answered=false` rows use refusal outcomes and `answered=true` rows use
 answered outcomes, and requires notes for non-passing outcomes.
 
-**Evaluation summary:** not yet run against a real policy pack. No statistics are claimed.
+**Evaluation summary:** a real development run was performed against a 10-document Markdown policy
+pack and the supplied 15-question CSV. The original pass produced 10 answered, 4 refusals and one
+execution failure — question ID 8, a transient provider error after bounded retries. ID 8 succeeded
+on a separate retry recorded in `evaluation_retry_id8.jsonl`, with the original failure left
+unchanged. Question ID 7 was originally refused because of an evidence-selection defect; after the
+fix it returned a grounded answer, recorded in `evaluation_postfix_id7.jsonl`, while the original
+refusal stays in `evaluation_raw.jsonl`. The effective execution state is 12 answered, 3 refusals
+and 0 unresolved execution failures. IDs 11 and 12 answered in the original run and were not
+retried.
+
+`results.csv` is the scored deliverable and uses the effective response for each question. Its
+outcomes are:
+
+| Outcome | Count | Rows |
+|---|---|---|
+| `correct` | 10 | 1–10 |
+| `partially_correct` | 2 | 11, 12 |
+| `correct_refusal` | 3 | 13–15 |
+| `incorrect` / `wrong_refusal` / `missed_refusal` | 0 | — |
+| **Total** | **15** | |
+
+Rows 11 and 12 are graded `partially_correct` and their `notes` explain why: row 11 omits the
+approval conclusion that follows from the expense-approval threshold, and row 12 does not compute
+the repayment amount. These two gradings are the judgement calls most worth an independent human
+check; all other rows are direct matches to the cited policy text. Execution status was never
+treated as correctness, and the outcome column records an explicit assessment against the source
+documents rather than being derived from `answered`. The internal provenance files
+(`evaluation_raw.jsonl`, `evaluation_retry_id8.jsonl`, `evaluation_postfix_id7.jsonl`) and the
+review worksheet `evaluation_review.csv` remain ignored by Git; `results.csv` and
+`test_questions.csv` are tracked.
+
+The mapping from each improvement goal to implementation, tests, and verification is in
+[`docs/requirements_traceability.md`](docs/requirements_traceability.md).
 
 ---
 
@@ -543,7 +679,9 @@ answered outcomes, and requires notes for non-passing outcomes.
 - `.env` and `.env.*` are ignored by git (except `.env.example`). Never commit API keys.
 - `policies/*.md` and nested `policies/**/*.md` are ignored so private documents are not published
   accidentally.
-- `test_questions.csv`, `judgements.csv`, `evaluation_review.csv`, and `results.csv` are ignored.
+- `test_questions.csv` and `results.csv` are tracked deliverables. `judgements.csv`,
+  `evaluation_review.csv`, `evaluation_raw.jsonl`, and `evaluation_*.jsonl` are internal working
+  and provenance files and are ignored.
 - Generated indexes (`data/index/`) and SQLite databases (`*.db`, `*.sqlite`) are ignored.
 - `.gitignore` does not untrack files that were already committed. Check `git status --short` and
   `git ls-files` before publishing a public repository.
@@ -576,6 +714,16 @@ answered outcomes, and requires notes for non-passing outcomes.
   multi-instance deployment would need shared cache/index infrastructure.
 - **Input scope:** only top-level `*.md` files are discovered; there is no PDF/DOCX ingestion,
   authentication, or web UI.
+- **PDF sources:** four contract PDFs were compared with their Markdown conversions. Narrative
+  text survives, but tables, check-box forms, and multi-column layouts do not convert reliably.
+  The application does not claim PDF support. See
+  [`docs/pdf_markdown_investigation.md`](docs/pdf_markdown_investigation.md).
+- **Conversation context:** bounded, in-memory, and per process. It resolves pronouns and ellipsis
+  for retrieval; it is never used as factual evidence.
+- **Query understanding:** deterministic normalisation, conservative typo correction, ambiguity
+  detection, and overview detection. No extra LLM call is made before retrieval.
+- **Retries:** only transient provider failures are retried; permanent configuration errors fail
+  fast with a safe message.
 
 ---
 
@@ -588,14 +736,18 @@ git branch --show-current
 git log -1 --oneline
 
 # Syntax check changed Python files
-python -m py_compile app/api.py app/cli.py scripts/ingest.py \
-  tests/test_api.py tests/test_cli.py tests/test_ingest_script.py
+python -m py_compile app/api.py app/cli.py app/pipeline.py app/conversation.py \
+  app/query_understanding.py scripts/ingest.py scripts/evaluate.py \
+  tests/test_api.py tests/test_cli.py tests/test_conversation.py \
+  tests/test_query_understanding.py tests/test_ingest_script.py
 
 # Deterministic unit/pipeline/CLI tests (no network/model/API key)
 python -m unittest \
-  tests.test_settings tests.test_ingestion tests.test_indexing tests.test_retrieval \
-  tests.test_generation tests.test_storage tests.test_pipeline tests.test_evaluation \
-  tests.test_cli tests.test_ingest_script -v
+  tests.test_settings tests.test_ingestion tests.test_indexing \
+  tests.test_query_understanding tests.test_conversation \
+  tests.test_retrieval tests.test_generation tests.test_storage \
+  tests.test_pipeline tests.test_evaluation tests.test_cli \
+  tests.test_ingest_script -v
 
 # Full suite after installing requirements
 pytest -v

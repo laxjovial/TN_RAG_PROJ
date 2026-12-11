@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import io
+import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts.evaluate import (
     ALLOWED_OUTCOMES,
     collect_evaluation_responses,
     finalize_results_csv,
     format_citations_column,
+    main,
 )
 
 
@@ -67,6 +73,105 @@ class EvaluationScriptTests(unittest.TestCase):
                 self.assertNotEqual(row["outcome"], "correct")
             self.assertEqual(saved[0]["outcome"], "")
             self.assertEqual(saved[1]["outcome"], "")
+
+    def test_collect_preserves_raw_responses_quotes_and_execution_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            in_csv = root / "test_questions.csv"
+            review_csv = root / "evaluation_review.csv"
+            raw_jsonl = root / "evaluation_raw.jsonl"
+            in_csv.write_text(
+                "id,question\n"
+                "1,How much hotel limit?\n"
+                "2,Trigger a failure?\n",
+                encoding="utf-8",
+            )
+
+            quote = "The maximum hotel limit is NGN 80,000 per night."
+
+            def fake_ask(q: str) -> dict:
+                if "failure" in q:
+                    raise RuntimeError("simulated transport failure")
+                return {
+                    "question": q,
+                    "answered": True,
+                    "answer": "NGN 80,000 per night.",
+                    "citations": [
+                        {
+                            "doc_id": "04_business_travel_policy",
+                            "section": "4",
+                            "quote": quote,
+                        }
+                    ],
+                }
+
+            collect_evaluation_responses(
+                in_csv, review_csv, ask_fn=fake_ask, raw_jsonl=raw_jsonl
+            )
+
+            records = [json.loads(line) for line in raw_jsonl.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]["id"], "1")
+            self.assertEqual(records[0]["status"], "answered")
+            self.assertIsNone(records[0]["error"])
+            self.assertEqual(records[0]["citations"][0]["quote"], quote)
+            self.assertEqual(records[0]["raw_response"]["answer"], "NGN 80,000 per night.")
+            self.assertEqual(records[1]["status"], "execution_failure")
+            self.assertIn("RuntimeError", records[1]["error"])
+            self.assertIsNone(records[1]["raw_response"])
+
+            with review_csv.open("r", encoding="utf-8", newline="") as f:
+                saved = list(csv.DictReader(f))
+            self.assertEqual(saved[1]["answered"], "false")
+            self.assertTrue(saved[1]["notes"].startswith("EXECUTION FAILURE"))
+
+    def test_finalize_rejects_execution_failure_as_a_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            review_csv = root / "review.csv"
+            results_csv = root / "results.csv"
+            review_csv.write_text(
+                "id,question,answered,answer,citations,outcome,notes\n"
+                "8,What is my budget?,false,,,,\"EXECUTION FAILURE (not a refusal): HTTP 503 from /ask\"\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "execution failure, not a refusal"):
+                finalize_results_csv(
+                    review_csv,
+                    results_csv,
+                    judgements={"8": {"outcome": "correct_refusal", "notes": ""}},
+                )
+
+    def test_cli_finalize_reports_execution_failure_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            review_csv = root / "review.csv"
+            review_csv.write_text(
+                "id,question,answered,answer,citations,outcome,notes\n"
+                "8,What is my budget?,false,,,,\"EXECUTION FAILURE (not a refusal): HTTP 503 from /ask\"\n",
+                encoding="utf-8",
+            )
+            argv = [
+                "evaluate.py",
+                "--mode",
+                "finalize",
+                "--review",
+                str(review_csv),
+                "--output",
+                str(root / "results.csv"),
+            ]
+
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
+                exit_code = main()
+
+            message = stderr.getvalue()
+            self.assertEqual(exit_code, 1)
+            self.assertTrue(message.startswith("error: "), message)
+            self.assertIn("execution failure, not a refusal", message)
+            self.assertNotIn("Traceback", message)
+            self.assertFalse((root / "results.csv").exists())
 
     def test_finalize_supports_all_six_allowed_outcomes_and_rejects_invalid(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

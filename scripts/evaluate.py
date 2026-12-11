@@ -81,12 +81,18 @@ def collect_evaluation_responses(
     input_csv: Path,
     review_csv: Path,
     ask_fn,
+    raw_jsonl: Path | None = None,
 ) -> list[dict[str, str]]:
-    """Run questions through ask_fn and write an ungraded review CSV with required columns."""
+    """Run questions through ask_fn and write an ungraded review CSV with required columns.
+
+    When ``raw_jsonl`` is supplied, one JSON object per question is also written with the
+    complete original response, including citation quotes and any execution error.
+    """
     if not input_csv.is_file():
         raise FileNotFoundError(f"Test questions file not found: {input_csv}")
 
     rows_out: list[dict[str, str]] = []
+    raw_records: list[dict] = []
     with input_csv.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for idx, row in enumerate(reader, start=1):
@@ -94,11 +100,28 @@ def collect_evaluation_responses(
             question = str(row.get("question", "")).strip()
             expected_answerable = row.get("answerable") or row.get("expected_answerable")
 
-            response = ask_fn(question)
-            answered = bool(response.get("answered", False))
-            answer = str(response.get("answer", ""))
-            citations_str = format_citations_column(response.get("citations", []))
-            outcome, notes = _initial_refusal_check(answered, expected_answerable)
+            error: str | None = None
+            response: dict = {}
+            try:
+                response = ask_fn(question)
+            except Exception as exc:  # Preserve execution failures instead of aborting the run.
+                error = f"{type(exc).__name__}: {exc}"
+
+            if error is None:
+                answered = bool(response.get("answered", False))
+                answer = str(response.get("answer", ""))
+                citations = response.get("citations", [])
+                citations_str = format_citations_column(citations)
+                outcome, notes = _initial_refusal_check(answered, expected_answerable)
+                status = "answered" if answered else "refused"
+            else:
+                answered = False
+                answer = ""
+                citations = []
+                citations_str = ""
+                outcome = ""
+                notes = f"EXECUTION FAILURE (not a refusal): {error}"
+                status = "execution_failure"
 
             rows_out.append(
                 {
@@ -111,12 +134,30 @@ def collect_evaluation_responses(
                     "notes": notes,
                 }
             )
+            raw_records.append(
+                {
+                    "id": qid,
+                    "question": question,
+                    "answered": answered,
+                    "answer": answer,
+                    "citations": citations,
+                    "error": error,
+                    "status": status,
+                    "raw_response": response if error is None else None,
+                }
+            )
 
     review_csv.parent.mkdir(parents=True, exist_ok=True)
     with review_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=RESULT_COLUMNS)
         writer.writeheader()
         writer.writerows(rows_out)
+
+    if raw_jsonl is not None:
+        raw_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with raw_jsonl.open("w", encoding="utf-8") as f:
+            for record in raw_records:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     return rows_out
 
@@ -153,12 +194,18 @@ def finalize_results_csv(
             qid = str(row.get("id", "")).strip()
             answered = str(row.get("answered", "")).strip().lower()
             outcome = str(row.get("outcome", "")).strip()
-            notes = str(row.get("notes", "")).strip()
+            original_notes = str(row.get("notes", "")).strip()
+            notes = original_notes
+
+            if original_notes.startswith("EXECUTION FAILURE (not a refusal):"):
+                raise ValueError(
+                    f"Row id={qid!r} is an execution failure, not a refusal. "
+                    "Retry the request (or exclude the row) before finalizing."
+                )
 
             if judgements and qid in judgements:
                 outcome = str(judgements[qid].get("outcome", outcome)).strip()
                 notes = str(judgements[qid].get("notes", notes)).strip()
-
             if outcome not in ALLOWED_OUTCOMES:
                 raise ValueError(
                     f"Row id={qid!r} has invalid outcome {outcome!r}. "
@@ -195,14 +242,21 @@ def finalize_results_csv(
         writer.writeheader()
         writer.writerows(final_rows)
 
-    correct_count = sum(1 for r in final_rows if r["outcome"] == "correct")
-    correct_refusal_count = sum(1 for r in final_rows if r["outcome"] == "correct_refusal")
+    outcome_counts = {
+        outcome: sum(1 for r in final_rows if r["outcome"] == outcome)
+        for outcome in ALLOWED_OUTCOMES
+    }
+    correct_count = outcome_counts["correct"]
+    correct_refusal_count = outcome_counts["correct_refusal"]
+    # "failures" means every row that is not a full pass; the per-outcome counts
+    # below distinguish partially_correct answers from real failures.
     failures_count = len(final_rows) - correct_count - correct_refusal_count
     return {
         "total": len(final_rows),
         "correct": correct_count,
         "correct_refusal": correct_refusal_count,
         "failures": failures_count,
+        "outcomes": outcome_counts,
     }
 
 
@@ -269,6 +323,12 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=PROJECT_ROOT / "test_questions.csv")
     parser.add_argument("--review", type=Path, default=PROJECT_ROOT / "evaluation_review.csv")
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "results.csv")
+    parser.add_argument(
+        "--raw-output",
+        type=Path,
+        default=PROJECT_ROOT / "evaluation_raw.jsonl",
+        help="Write the complete original response and citation quotes as JSON Lines.",
+    )
     parser.add_argument("--judgements", type=Path, default=None)
     parser.add_argument("--base-url", default="http://localhost:8000")
     args = parser.parse_args()
@@ -278,26 +338,39 @@ def main() -> int:
             input_csv=args.input,
             review_csv=args.review,
             ask_fn=lambda q: call_ask_http(args.base_url, q),
+            raw_jsonl=args.raw_output,
         )
         answered_count = sum(1 for r in rows if r["answered"] == "true")
-        refused_count = len(rows) - answered_count
+        refused_count = sum(1 for r in rows if r["answered"] == "false" and not r["notes"].startswith("EXECUTION FAILURE"))
+        failed_count = sum(1 for r in rows if r["notes"].startswith("EXECUTION FAILURE"))
         print(
             f"Collected {len(rows)} responses -> {args.review} "
-            f"(answered={answered_count}, refused={refused_count}). "
+            f"(answered={answered_count}, refused={refused_count}, execution_failures={failed_count}). "
+            f"Raw responses -> {args.raw_output}. "
             f"Next step: review and classify outcomes via '--mode review' or edit the CSV and run '--mode finalize'."
         )
         return 0
 
-    if args.mode == "review":
-        summary = interactive_review(args.review, args.output)
-    else:
-        judgements = load_judgements_csv(args.judgements) if args.judgements else None
-        summary = finalize_results_csv(args.review, args.output, judgements=judgements)
+    try:
+        if args.mode == "review":
+            summary = interactive_review(args.review, args.output)
+        else:
+            judgements = load_judgements_csv(args.judgements) if args.judgements else None
+            summary = finalize_results_csv(args.review, args.output, judgements=judgements)
+    except (ValueError, FileNotFoundError) as exc:
+        # Invalid review input is a user-facing condition, not a crash: report it concisely
+        # and keep the non-zero exit status so scripts still detect the failure.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
+    breakdown = ", ".join(
+        f"{outcome}={count}"
+        for outcome, count in summary["outcomes"].items()
+        if count
+    )
     print(
         f"Finalized {summary['total']} rows -> {args.output} "
-        f"(correct={summary['correct']}, correct_refusal={summary['correct_refusal']}, "
-        f"failures={summary['failures']})"
+        f"({breakdown}; not a full pass={summary['failures']})"
     )
     return 0
 
