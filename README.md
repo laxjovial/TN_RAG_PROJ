@@ -85,8 +85,9 @@ TN_RAG_PROJ/
 ├── data/                      # Generated indexes and SQLite database (ignored by git)
 ├── docs/
 │   ├── pdf_markdown_investigation.md  # PDF vs Markdown conversion findings
-│   └── requirements_traceability.md   # Goal-to-code-to-test-to-verification mapping
-├── policies/                  # Your Markdown documents (ignored by git)
+│   ├── requirements_traceability.md   # Goal-to-code-to-test-to-verification mapping
+│   └── writeup.md                     # Failure analysis, improvements, limitations
+├── policies/                  # The 10 supplied Markdown policy documents
 ├── scripts/
 │   ├── ingest.py              # Build/refresh the indexes
 │   └── evaluate.py            # Collect, review, and finalize evaluation results
@@ -572,7 +573,9 @@ pytest -v
 `tests/test_api.py` uses FastAPI `TestClient` with stub embedders/generators. Live
 `sentence-transformers` embeddings and live Gemini calls are not part of the automated unit
 suite. A goal-by-goal mapping of code, tests, and verified results is in
-[`docs/requirements_traceability.md`](docs/requirements_traceability.md).
+[`docs/requirements_traceability.md`](docs/requirements_traceability.md). The optional short
+write-up on failures, improvements, and limitations is in
+[`docs/writeup.md`](docs/writeup.md).
 
 ### Current verified status in this environment
 
@@ -670,15 +673,17 @@ review worksheet `evaluation_review.csv` remain ignored by Git; `results.csv` an
 `test_questions.csv` are tracked.
 
 The mapping from each improvement goal to implementation, tests, and verification is in
-[`docs/requirements_traceability.md`](docs/requirements_traceability.md).
+[`docs/requirements_traceability.md`](docs/requirements_traceability.md). The optional short
+write-up covering failures, improvements, and known limitations is in
+[`docs/writeup.md`](docs/writeup.md).
 
 ---
 
 ## 11. Privacy and security
 
 - `.env` and `.env.*` are ignored by git (except `.env.example`). Never commit API keys.
-- `policies/*.md` and nested `policies/**/*.md` are ignored so private documents are not published
-  accidentally.
+- The 10 supplied policy documents in `policies/` are tracked because they are part of the
+  submission. Do not add documents there that are not meant to be published.
 - `test_questions.csv` and `results.csv` are tracked deliverables. `judgements.csv`,
   `evaluation_review.csv`, `evaluation_raw.jsonl`, and `evaluation_*.jsonl` are internal working
   and provenance files and are ignored.
